@@ -358,6 +358,101 @@ class TestGui(unittest.TestCase):
         self.root.update()
         self.assertEqual(self.ui._canvas.yview()[0], 0.0)
 
+    # ------------------------------------------------- кнопка «Вставить» (4)
+    def test_paste_button_sits_between_entry_and_search(self):
+        """Порядок в строке: поле пути → «Вставить» → «Поиск…»."""
+        box = self.ui.source_var_entry.master
+        buttons = {}
+        for child in box.winfo_children():
+            if isinstance(child, app_mod.ttk.Button):
+                buttons[child.cget("text")] = child
+        self.assertIn("Вставить", buttons)
+        self.assertEqual(int(buttons["Вставить"].grid_info()["column"]), 1)
+        self.assertEqual(int(buttons["Поиск…"].grid_info()["column"]), 2)
+
+    def test_paste_source_puts_path_into_field(self):
+        """Путь из буфера подставляется и сразу распознаётся ffprobe."""
+        self.ui.clipboard_clear()
+        self.ui.clipboard_append(self.source)
+        self.ui.paste_source()
+        self.assertEqual(self.ui.source_var.get(), self.source)
+        self.root.update()
+        self.ui._inspect_source(self.source)
+        self.assertIn("видео + аудио", self.ui.info_var.get())
+
+    def test_paste_source_strips_file_uri(self):
+        """Файловый менеджер кладёт file:///… — нужен обычный путь."""
+        uri = "file://" + self.source.replace(" ", "%20")
+        self.ui.clipboard_clear()
+        self.ui.clipboard_append(uri)
+        self.ui.paste_source()
+        self.assertEqual(self.ui.source_var.get(), self.source)
+
+    def test_paste_source_ignores_empty_clipboard(self):
+        """Пустой буфер не должен ничего менять и не должен падать."""
+        self.ui.source_var.set("/tmp/keep.mp4")
+
+        def _empty():
+            raise tk.TclError("буфер пуст")
+
+        original = self.ui.master.clipboard_get
+        self.ui.master.clipboard_get = _empty
+        try:
+            self.ui.paste_source()
+        finally:
+            self.ui.master.clipboard_get = original
+        self.assertEqual(self.ui.source_var.get(), "/tmp/keep.mp4")
+
+    def test_clean_pasted_path_variants(self):
+        """Разные формы вставленного текста сводятся к одному пути."""
+        clean = app_mod.App._clean_pasted_path
+        self.assertEqual(clean("  /a.mp4\n/b.mp4  "), "/a.mp4")
+        self.assertEqual(clean("'/home/u/my clip.mp4'"), "/home/u/my clip.mp4")
+        self.assertEqual(clean("file:///tmp/a%20b.mp4"), "/tmp/a b.mp4")
+        self.assertEqual(clean(""), "")
+        self.assertEqual(clean("/plain/path.mkv"), "/plain/path.mkv")
+    def test_paned_window_holds_two_panes(self):
+        """Панели и журнал живут в вертикальном Panedwindow."""
+        self.assertIsInstance(self.ui._paned, app_mod.ttk.Panedwindow)
+        self.assertEqual(str(self.ui._paned.cget("orient")), "vertical")
+        self.assertEqual(len(self.ui._paned.panes()), 2)
+
+    def test_log_default_height_is_five_lines(self):
+        """По умолчанию журнал показывает ровно LOG_DEFAULT_LINES строк."""
+        self.assertEqual(app_mod.LOG_DEFAULT_LINES, 5)
+        self.assertEqual(int(self.ui.log_text.cget("height")), 5)
+
+    def test_sash_can_be_moved(self):
+        """Разделитель перетаскивается — высота журнала меняется."""
+        self.root.geometry("900x700")
+        self.root.update()
+        self.ui._init_sash()
+        self.root.update()
+        before_sash = self.ui._paned.sashpos(0)
+        before_log = self.ui.log_text.winfo_height()
+
+        self.ui._paned.sashpos(0, max(60, before_sash - 120))
+        self.root.update()
+        after_sash = self.ui._paned.sashpos(0)
+        after_log = self.ui.log_text.winfo_height()
+
+        self.assertNotEqual(before_sash, after_sash,
+                            "разделитель не сдвинулся")
+        self.assertGreater(after_log, before_log,
+                           "журнал не вырос вместе с разделителем")
+
+    def test_initial_sash_gives_log_about_five_lines(self):
+        """Стартовая позиция разделителя соответствует пяти строкам журнала."""
+        self.root.geometry("900x760")
+        self.root.update()
+        self.ui._init_sash()
+        self.root.update()
+        line = self.ui._log_line_height()
+        # Журнал должен занимать примерно 5 строк текста плюс рамку/заголовок.
+        self.assertLess(abs(self.ui.log_text.winfo_height()
+                            - line * app_mod.LOG_DEFAULT_LINES), line * 4,
+                        self.ui.log_text.winfo_height())
+
     # ------------------------------------------------- панель «Скачать по ссылке»
     def test_download_panel_has_rows(self):
         """По умолчанию видна одна строка скачивания, есть кнопка «+»."""
