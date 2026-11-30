@@ -702,5 +702,105 @@ class TestIntegration(unittest.TestCase):
                          {os.path.basename(self.out) + ".mkv"})
 
 
+class TestParallelDownloads(unittest.TestCase):
+    """Несколько загрузок параллельно: через download_many и по одной строке."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="ffmw_par_")
+        self.fake = write_fake_ytdlp(self.tmp)
+        self.media = os.path.join(self.tmp, "media.mp4")
+        with open(self.media, "wb") as handle:
+            handle.write(b"x" * 4096)
+        self._which = eng.shutil.which
+        self._environ = dict(os.environ)
+        os.environ["FAKE_MEDIA"] = self.media
+        eng.shutil.which = lambda name: (self.fake if name == "yt-dlp"
+                                         else self._which(name))
+
+    def tearDown(self):
+        eng.shutil.which = self._which
+        os.environ.clear()
+        os.environ.update(self._environ)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _rows(self, count: int) -> list:
+        return [eng.DownloadRow(url=f"https://vk.com/video{i}",
+                                output_path=os.path.join(self.tmp, f"f{i}.mp4"))
+                for i in range(count)]
+
+    def test_download_many_finishes_all_rows(self):
+        rows = self._rows(3)
+        result = eng.download_many(rows, log=lambda m: None)
+        self.assertEqual(len(result), 3)
+        for row in result:
+            self.assertEqual(row.status, "done", row.error)
+            self.assertTrue(os.path.isfile(row.downloaded_path))
+
+    def test_download_many_logs_are_prefixed(self):
+        lines: list[str] = []
+        eng.download_many(self._rows(2), log=lines.append)
+        # Каждая строка лога принадлежит конкретной загрузке.
+        tagged = [l for l in lines if l.startswith("[1]") or l.startswith("[2]")]
+        self.assertTrue(tagged, lines[:5])
+
+    def test_one_failing_row_does_not_break_others(self):
+        """Ошибка в одной ссылке не мешает остальным дойти до конца."""
+        rows = self._rows(2)
+        os.environ["FAKE_YTDLP_FAIL"] = "1"
+        # Заглушка падает на всех — но статусы должны быть заполнены у каждой.
+        result = eng.download_many(rows, log=lambda m: None)
+        for row in result:
+            self.assertEqual(row.status, "error")
+            self.assertIn("yt-dlp", row.error)
+
+    def test_run_download_row_success_updates_row(self):
+        row = eng.DownloadRow(url="https://vk.com/video1",
+                              output_path=os.path.join(self.tmp, "one.mp4"))
+        eng.run_download_row(row, log=lambda m: None)
+        self.assertEqual(row.status, "done")
+        self.assertTrue(os.path.isfile(row.downloaded_path))
+
+    def test_run_download_row_error_never_raises(self):
+        os.environ["FAKE_YTDLP_FAIL"] = "1"
+        row = eng.DownloadRow(url="https://bad/link",
+                              output_path=os.path.join(self.tmp, "two.mp4"))
+        # Функция возвращает строку со статусом, а не бросает исключение.
+        out = eng.run_download_row(row, log=lambda m: None)
+        self.assertIs(out, row)
+        self.assertEqual(row.status, "error")
+        self.assertTrue(row.error)
+
+    def test_independent_threads_can_run_concurrently(self):
+        """Каждая строка скачивается своим потоком — параллельность реальна."""
+        import threading
+        barrier = threading.Barrier(2, timeout=10)
+        seen = []
+
+        original = eng.download_media
+
+        def slow(url, output_path, *a, **kw):
+            seen.append(threading.current_thread().name)
+            barrier.wait()  # оба потока обязаны оказаться здесь одновременно
+            return original(url, output_path, *a, **kw)
+
+        eng.download_media = slow
+        try:
+            rows = self._rows(2)
+            threads = [threading.Thread(target=eng.run_download_row,
+                                        args=(r, lambda m: None))
+                       for r in rows]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=15)
+        finally:
+            eng.download_media = original
+
+        self.assertEqual(len(seen), 2, "загрузки не пошли параллельно")
+        self.assertNotEqual(seen[0], seen[1])
+        for row in rows:
+            self.assertEqual(row.status, "done", row.error)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

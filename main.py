@@ -30,6 +30,9 @@ TOOLS = ["Обрезка", "Конвертация", "Склеивание", "Г
 EMPTY_TOOL = "— не выбран —"
 TOOL_CHOICES = [EMPTY_TOOL, *TOOLS]
 
+# Разумный предел: больше десяти строк скачивания в одной панели уже нечитаемо.
+MAX_DOWNLOAD_ROWS = 10
+
 # Вариант «Конечного формата»: картинку выкинуть, оставить только звук.
 # Пустое значение понимает движок (см. eng.AUDIO_ONLY_FORMAT).
 AUDIO_ONLY_CHOICE = "— только звук —"
@@ -362,6 +365,246 @@ class RowPanel(ttk.Frame):
         return None
 
 
+class DownloadRowPanel(ttk.Frame):
+    """Одна строка загрузки: ссылка, вариант, куда сохранить, своя кнопка «Скачать».
+
+    Строки полностью независимы: у каждой свой список вариантов с сайта, своё
+    имя файла и свой рабочий поток. Поэтому несколько ссылок можно запустить
+    одну за другой, и они будут качаться одновременно, не мешая друг другу:
+    ошибка или отмена одной строки не затрагивает остальные.
+    """
+
+    def __init__(self, master, app: "App", index: int,
+                 on_remove=None) -> None:
+        super().__init__(master, style="Row.TFrame")
+        self.app = app
+        self.index = index
+        # Варианты, полученные с сайта именно для этой ссылки.
+        self.options: list[eng.FormatOption] = []
+        self.worker: threading.Thread | None = None
+        self.cancel_event = threading.Event()
+        self.formats_loading = False
+        self.job: eng.DownloadRow | None = None
+
+        self.url_var = tk.StringVar()
+        self.variant_var = tk.StringVar(value=eng.DOWNLOAD_BEST)
+        self.target_var = tk.StringVar()
+        self.status_var = tk.StringVar(value="")
+
+        self.columnconfigure(1, weight=1)
+
+        self.title = ttk.Label(self, text=f"Ссылка {index + 1}:",
+                               style="RowLabel.TLabel")
+        self.title.grid(row=0, column=0, sticky="w")
+        self.entry_url = ttk.Entry(self, textvariable=self.url_var)
+        self.entry_url.grid(row=0, column=1, sticky="ew", padx=(0, 6),
+                            pady=(0, 3))
+        ttk.Button(self, text="Вставить", width=9,
+                   command=self.paste_url).grid(row=0, column=2, padx=(0, 6),
+                                                pady=(0, 3))
+        self.formats_btn = ttk.Button(self, text="Показать варианты", width=15,
+                                      command=self.load_formats,
+                                      state="disabled")
+        self.formats_btn.grid(row=0, column=3, pady=(0, 3))
+
+        ttk.Label(self, text="Вариант:").grid(row=1, column=0, sticky="w")
+        self.variant_combo = ttk.Combobox(self, textvariable=self.variant_var,
+                                          width=44, state="readonly",
+                                          values=[eng.DOWNLOAD_BEST])
+        self.variant_combo.grid(row=1, column=1, columnspan=3, sticky="ew",
+                                pady=(0, 3))
+
+        ttk.Label(self, text="Сохранить как:").grid(row=2, column=0, sticky="w")
+        self.entry_target = ttk.Entry(self, textvariable=self.target_var)
+        self.entry_target.grid(row=2, column=1, sticky="ew", padx=(0, 6))
+        ttk.Button(self, text="Файл…", width=9,
+                   command=self.pick_target).grid(row=2, column=2, padx=(0, 6))
+        self.download_btn = ttk.Button(self, text="Скачать", width=10,
+                                       command=self.toggle_download,
+                                       state="disabled")
+        self.download_btn.grid(row=2, column=3, sticky="e")
+
+        self.status_label = ttk.Label(self, textvariable=self.status_var,
+                                      style="Hint.TLabel")
+        self.status_label.grid(row=3, column=0, columnspan=4, sticky="w",
+                               pady=(2, 0))
+
+        # «×» есть только у добавленных строк: базовую убирать не от чего.
+        self.remove_btn = None
+        if on_remove is not None:
+            self.remove_btn = ttk.Button(self, text="×", width=3,
+                                         command=on_remove)
+            self.remove_btn.grid(row=0, column=4, padx=(6, 0), sticky="ne")
+
+        self.url_var.trace_add("write", lambda *_: self._update_buttons())
+        self._update_buttons()
+
+    # ------------------------------------------------------------- состояние
+    def set_index(self, index: int) -> None:
+        self.index = index
+        self.title.config(text=f"Ссылка {index + 1}:")
+
+    def is_busy(self) -> bool:
+        return bool(self.worker and self.worker.is_alive())
+
+    def set_status(self, text: str) -> None:
+        self.status_var.set(text)
+
+    def _update_buttons(self) -> None:
+        """Кнопки активны, только когда в строке есть ссылка."""
+        ready = bool(self.url_var.get().strip())
+        if str(self.download_btn["state"]) not in ("normal", "active"):
+            self.download_btn.config(state="normal" if ready else "disabled")
+        elif not ready:
+            self.download_btn.config(state="disabled")
+        if not self.formats_loading:
+            state = "normal" if ready else "disabled"
+            if str(self.formats_btn["state"]) != state:
+                self.formats_btn.config(state=state)
+
+    def _set_downloading(self, busy: bool) -> None:
+        """Кнопка «Скачать» во время работы становится кнопкой «Отмена»."""
+        if busy:
+            self.download_btn.config(text="Отмена", state="normal")
+            self.formats_btn.config(state="disabled")
+        else:
+            self.download_btn.config(text="Скачать")
+            self._update_buttons()
+
+    # --------------------------------------------------------------- действия
+    def paste_url(self) -> None:
+        """Берёт ссылку из буфера обмена (если там текст)."""
+        try:
+            text = self.app.master.clipboard_get().strip()
+        except tk.TclError:
+            text = ""
+        if text:
+            self.url_var.set(text.splitlines()[0])
+
+    def load_formats(self) -> None:
+        """Спрашивает сайт, какие варианты доступны именно для этой ссылки."""
+        url = self.url_var.get().strip()
+        if not url or self.formats_loading:
+            return
+        self.formats_btn.config(state="disabled", text="Загрузка…")
+        self.formats_loading = True
+        self.options = []
+        self.variant_var.set(eng.DOWNLOAD_BEST)
+        self.variant_combo.config(values=[eng.DOWNLOAD_BEST])
+        self.cancel_event.clear()
+
+        def _load() -> None:
+            try:
+                options = eng.list_download_formats(
+                    url, self.app.log, self.cancel_event.is_set)
+                self.app.log_queue.put(("formats", self, options))
+            except eng.EngineError as exc:
+                self.app.log_queue.put(("formats_failed", self, str(exc)))
+            except Exception as exc:  # noqa: BLE001 - показываем всё в лог
+                self.app.log_queue.put(("formats_failed", self,
+                                        f"Непредвиденная ошибка: {exc}"))
+
+        threading.Thread(target=_load, daemon=True).start()
+
+    def apply_formats(self, options: list) -> None:
+        """Заполняет список вариантов; вызывается только из потока Tkinter."""
+        self.formats_loading = False
+        self.options = options
+        labels = eng.format_choices(options)
+        self.variant_combo.config(values=labels)
+        self.variant_var.set(labels[0] if labels else eng.DOWNLOAD_BEST)
+        self.formats_btn.config(state="normal", text="Показать варианты")
+        if not options:
+            self.app.log("Сайт не вернул список вариантов — "
+                         "будет скачано лучшее доступное")
+
+    def formats_failed(self, message: str) -> None:
+        self.formats_loading = False
+        self.formats_btn.config(state="normal", text="Показать варианты")
+        self.set_status("✗ " + message)
+
+    # ------------------------------------------------------- имя файла цели
+    def extension(self) -> str:
+        """Расширение файла по умолчанию: берём из варианта сайта."""
+        option = eng.find_format(self.options, self.variant_var.get().strip())
+        if option is not None and option.ext:
+            return option.ext
+        return "mp4"
+
+    def default_target(self) -> str:
+        prefix = "download" if self.index == 0 else f"download_{self.index + 1}"
+        return os.path.join(self.app._home_dir(),
+                            f"{prefix}.{self.extension()}")
+
+    def pick_target(self) -> None:
+        fmt = self.extension()
+        initial = self.target_var.get() or self.default_target()
+        path = filedialog.asksaveasfilename(
+            title="Куда сохранить загруженный файл",
+            initialdir=os.path.dirname(initial) or self.app._home_dir(),
+            initialfile=os.path.basename(initial),
+            defaultextension="." + fmt,
+            filetypes=FILE_TYPES)
+        if path:
+            self.target_var.set(path)
+
+    # ------------------------------------------------------------- загрузка
+    def toggle_download(self) -> None:
+        """Та же кнопка: пока не качаем — запускаем, иначе — отменяем."""
+        if self.is_busy():
+            self.cancel_event.set()
+            self.set_status("отмена…")
+            return
+        self.start_download()
+
+    def build_job(self) -> eng.DownloadRow:
+        """Собирает параметры скачивания. Делается в потоке Tkinter: список
+        вариантов менять из рабочего потока нельзя."""
+        url = self.url_var.get().strip()
+        if not url:
+            raise eng.EngineError("Укажите ссылку для загрузки")
+        target = self.target_var.get().strip() or self.default_target()
+        option = eng.find_format(self.options, self.variant_var.get().strip())
+        format_spec, merge_ext, remux_ext = eng.plan_download(option, target)
+        return eng.DownloadRow(url=url, format_spec=format_spec,
+                               merge_ext=merge_ext, remux_ext=remux_ext,
+                               output_path=target,
+                               variant_label=self.variant_var.get().strip())
+
+    def start_download(self) -> None:
+        if self.is_busy():
+            return
+        try:
+            job = self.build_job()
+        except eng.EngineError as exc:
+            messagebox.showerror("Ошибка", str(exc))
+            return
+
+        self.job = job
+        self.cancel_event.clear()
+        self.app.log("=" * 68)
+        self.app.log(f"Загрузка {self.index + 1}: {job.url}")
+        self._set_downloading(True)
+        self.set_status("скачивание…")
+        self.app._download_started()
+        self.worker = threading.Thread(target=self._worker, daemon=True)
+        self.worker.start()
+
+    def _worker(self) -> None:
+        # run_download_row сам превращает ошибки в статус строки, поэтому
+        # отмена или битая ссылка одной закачки не роняют этот поток.
+        eng.run_download_row(self.job, self.app.log, self.cancel_event.is_set)
+        self.app.log_queue.put(("download_row", self, self.job))
+
+    def apply_result(self, job: "eng.DownloadRow") -> None:
+        """Применяет итог загрузки. Вызывается только из потока Tkinter."""
+        self._set_downloading(False)
+        if job.status == "done":
+            self.set_status("✓ " + job.downloaded_path)
+        else:
+            self.set_status("✗ " + (job.error or "ошибка"))
+
+
 class App(ttk.Frame):
     def __init__(self, master: tk.Tk) -> None:
         super().__init__(master, padding=12)
@@ -374,6 +617,9 @@ class App(ttk.Frame):
         self._target_auto = True
         # Флаг на время программной установки пути, чтобы не спутать её с правкой.
         self._updating_target = False
+
+        self._active_downloads = 0
+        self._progress_running = False
 
         self._setup_style()
         self._build_ui()
@@ -407,6 +653,7 @@ class App(ttk.Frame):
         """Останавливает цикл журнала перед уничтожением окна."""
         self._alive = False
         self.cancel_event.set()
+        self.cancel_downloads()
         for job in (self._after_id, self._inspect_job):
             if job is None:
                 continue
@@ -431,66 +678,48 @@ class App(ttk.Frame):
         ttk.Label(self, text="FFmpeg: пакетное преобразование медиа",
                   style="Title.TLabel").grid(row=0, column=0, sticky="w")
 
-        # --- загрузка по ссылке (предварительный шаг к обработке)
+        # --- прокручиваемая область: все панели, которые могут разрастись
+        # (строки скачивания и строки инструментов), живут внутри canvas с
+        # ползунком справа и прокруткой колесом мыши. Кнопки и журнал
+        # закреплены вне скролла — они всегда на виду.
+        scroll_area = ttk.Frame(self)
+        scroll_area.grid(row=1, column=0, sticky="nsew", pady=(8, 4))
+        scroll_area.columnconfigure(0, weight=1)
+        scroll_area.rowconfigure(0, weight=1)
+        self._canvas = tk.Canvas(scroll_area, highlightthickness=0, bd=0)
+        self._vscroll = ttk.Scrollbar(scroll_area, orient="vertical",
+                                      command=self._canvas.yview)
+        self._canvas.configure(yscrollcommand=self._vscroll.set)
+        self._canvas.grid(row=0, column=0, sticky="nsew")
+        self._vscroll.grid(row=0, column=1, sticky="ns")
+        body = ttk.Frame(self._canvas)
+        self._body_window = self._canvas.create_window((0, 0), window=body,
+                                                       anchor="nw")
+        body.bind("<Configure>", self._on_body_configure)
+        self._canvas.bind("<Configure>", self._on_canvas_configure)
+
+        # --- загрузка по ссылке (отдельные строки, каждая — своя закачка)
         download_box = ttk.Labelframe(
-            self, text="Скачать по ссылке (YouTube, VK Video и др.)")
-        download_box.grid(row=1, column=0, sticky="ew", pady=(8, 4))
-        download_box.columnconfigure(1, weight=1)
-        self.download_url_var = tk.StringVar()
-        ttk.Label(download_box, text="Ссылка:").grid(
-            row=0, column=0, sticky="w")
-        ttk.Entry(download_box, textvariable=self.download_url_var).grid(
-            row=1, column=1, sticky="ew", padx=(0, 6), pady=(0, 4))
-        ttk.Button(download_box, text="Вставить", width=9,
-                   command=self._paste_download_url).grid(
-            row=1, column=2, padx=(0, 6), pady=(0, 4))
-        self.formats_btn = ttk.Button(download_box, text="Показать варианты",
-                                      width=15, command=self.load_formats,
-                                      state="disabled")
-        self.formats_btn.grid(row=1, column=3, pady=(0, 4))
+            body, text="Скачать по ссылке (YouTube, VK Video и др.)")
+        download_box.grid(row=0, column=0, sticky="ew", pady=(0, 4))
+        download_box.columnconfigure(0, weight=1)
+        ttk.Label(download_box,
+                  text="Каждая строка скачивается своей кнопкой: можно запустить "
+                       "несколько загрузок параллельно. Для VK/YouTube нужен yt-dlp.",
+                  style="Hint.TLabel").grid(row=0, column=0, sticky="w",
+                                            padx=4, pady=(2, 4))
 
-        # Варианты берутся с сайта: скачиваем ровно то, что там есть, и пока
-        # этого хватает — ничего не перекодируем. Формат и качество звука тоже
-        # выбираются на сайте, отдельной настройки не нужно — при желании звук
-        # приводится к нужному шагом «Конвертация» уже после скачивания.
-        ttk.Label(download_box, text="Вариант:").grid(
-            row=2, column=0, sticky="w")
-        self.download_variant_var = tk.StringVar(value=eng.DOWNLOAD_BEST)
-        self.download_variant_combo = ttk.Combobox(
-            download_box, textvariable=self.download_variant_var, width=44,
-            state="readonly", values=[eng.DOWNLOAD_BEST])
-        self.download_variant_combo.grid(row=2, column=1, columnspan=3,
-                                         sticky="ew", pady=(0, 4))
-
-        self.download_target_var = tk.StringVar()
-        ttk.Label(download_box, text="Сохранить как:").grid(
-            row=3, column=0, sticky="w")
-        ttk.Entry(download_box, textvariable=self.download_target_var).grid(
-            row=4, column=1, sticky="ew", padx=(0, 6))
-        ttk.Button(download_box, text="Файл…", width=9,
-                   command=self._pick_download_target).grid(
-            row=4, column=2, padx=(0, 6))
-        self.download_btn = ttk.Button(download_box, text="Скачать", width=10,
-                                       command=self.start_download,
-                                       state="disabled")
-        self.download_btn.grid(row=4, column=3, sticky="e")
-        self.download_hint_var = tk.StringVar(value=self._download_hint_text())
-        ttk.Label(download_box, textvariable=self.download_hint_var,
-                  style="Hint.TLabel").grid(row=5, column=0, columnspan=4,
-                                            sticky="w", pady=(4, 0))
-
-        # Реакция на смену варианта: она определяет, просить ли у сайта
-        # склейку или remux.
-        self.download_variant_var.trace_add(
-            "write", lambda *_: self._update_download_state())
-        self.download_url_var.trace_add(
-            "write", lambda *_: self._update_download_state())
-        # Доступные варианты и выбранная строка → параметры скачивания.
-        self._download_options: list[eng.FormatOption] = []
+        self._downloads_box = ttk.Frame(download_box)
+        self._downloads_box.grid(row=1, column=0, sticky="ew")
+        self._downloads_box.columnconfigure(0, weight=1)
+        self.download_rows: list[DownloadRowPanel] = []
+        self._add_download_btn = ttk.Button(
+            download_box, text="+", width=3, command=self._add_download_row)
+        self._add_download_row()
 
         # --- входной файл
-        input_box = ttk.Labelframe(self, text="Исходный файл")
-        input_box.grid(row=2, column=0, sticky="ew", pady=(8, 4))
+        input_box = ttk.Labelframe(body, text="Исходный файл")
+        input_box.grid(row=1, column=0, sticky="ew", pady=(8, 4))
         input_box.columnconfigure(0, weight=1)
         self.source_var = tk.StringVar()
         ttk.Entry(input_box, textvariable=self.source_var).grid(
@@ -502,12 +731,10 @@ class App(ttk.Frame):
                   style="Hint.TLabel").grid(row=1, column=0, columnspan=2,
                                             sticky="w", pady=(4, 0))
 
-        self._formats_loading = False
-
         # --- инструменты
         self._tools_box = ttk.Labelframe(
-            self, text="Инструменты (шаги выполняются сверху вниз)")
-        self._tools_box.grid(row=3, column=0, sticky="ew", pady=4)
+            body, text="Инструменты (шаги выполняются сверху вниз)")
+        self._tools_box.grid(row=2, column=0, sticky="ew", pady=4)
         self._tools_box.columnconfigure(0, weight=1)
         self.rows: list[RowPanel] = []
         self._add_row_btn = ttk.Button(
@@ -515,8 +742,8 @@ class App(ttk.Frame):
         self._add_row()
 
         # --- выход
-        output_box = ttk.Labelframe(self, text="Результат")
-        output_box.grid(row=4, column=0, sticky="ew", pady=4)
+        output_box = ttk.Labelframe(body, text="Результат")
+        output_box.grid(row=3, column=0, sticky="ew", pady=4)
         output_box.columnconfigure(0, weight=1)
         self.target_var = tk.StringVar()
         ttk.Entry(output_box, textvariable=self.target_var).grid(
@@ -524,9 +751,11 @@ class App(ttk.Frame):
         ttk.Button(output_box, text="Сохранить как…", width=14,
                    command=self.pick_target).grid(row=0, column=1)
 
-        # --- кнопки
+        body.columnconfigure(0, weight=1)
+
+        # --- кнопки (вне скролла: всегда на виду)
         buttons = ttk.Frame(self)
-        buttons.grid(row=5, column=0, sticky="ew", pady=(4, 6))
+        buttons.grid(row=2, column=0, sticky="ew", pady=(4, 6))
         self.run_btn = ttk.Button(buttons, text="Преобразовать",
                                   style="Run.TButton", command=self.start)
         self.run_btn.grid(row=0, column=0, padx=(0, 6))
@@ -539,12 +768,12 @@ class App(ttk.Frame):
         self.progress.grid(row=0, column=3, sticky="ew")
         buttons.columnconfigure(3, weight=1)
 
-        # --- лог
+        # --- лог (вне скролла: своя прокрутка внутри текста)
         log_box = ttk.Labelframe(self, text="Журнал")
-        log_box.grid(row=6, column=0, sticky="nsew", pady=(4, 0))
+        log_box.grid(row=3, column=0, sticky="nsew", pady=(4, 0))
         log_box.columnconfigure(0, weight=1)
         log_box.rowconfigure(0, weight=1)
-        self.log_text = tk.Text(log_box, height=12, wrap="word",
+        self.log_text = tk.Text(log_box, height=7, wrap="word",
                                 background="#1e1f22", foreground="#d7dae0",
                                 insertbackground="#d7dae0", relief="flat")
         scroll = ttk.Scrollbar(log_box, command=self.log_text.yview)
@@ -553,9 +782,59 @@ class App(ttk.Frame):
         scroll.grid(row=0, column=1, sticky="ns")
 
         self.grid_columnconfigure(0, weight=1)
-        self.grid_rowconfigure(6, weight=1)
+        self.grid_rowconfigure(1, weight=3)
+        self.grid_rowconfigure(3, weight=2)
+
+        # Колесо мыши: bind_all ловит событие на любом дочернем виджете
+        # (поля, списки, фреймы), поэтому прокрутка работает по всему окну.
+        self.bind_all("<MouseWheel>", self._on_mousewheel)
+        self.bind_all("<Button-4>", self._on_mousewheel)
+        self.bind_all("<Button-5>", self._on_mousewheel)
+
         self._update_run_state()
-        self._update_download_state()
+
+    # ----------------------------------------------------- прокрутка окна
+    def _on_body_configure(self, _event=None) -> None:
+        """Высота внутреннего фрейма меняется — обновляем область прокрутки."""
+        self._canvas.configure(scrollregion=self._canvas.bbox("all"))
+
+    def _on_canvas_configure(self, event) -> None:
+        """Внутренний фрейм растягивается на всю ширину canvas."""
+        self._canvas.itemconfigure(self._body_window, width=event.width)
+
+    def _on_mousewheel(self, event) -> None:
+        """Крутит общую область. Над журналом и списками — их собственная."""
+        widget = event.widget
+        # Выпадающий список Combobox живёт в отдельном toplevel: там колесо
+        # должно работать по самому списку, а не по нашей странице.
+        if not self._belongs_to(widget, self):
+            return
+        # Внутри текстового журнала и списков колесо должно прокручивать их
+        # самих, а не всю страницу.
+        if self._belongs_to(widget, self.log_text):
+            return
+        if isinstance(widget, (tk.Text, tk.Listbox)):
+            return
+        if event.num == 4:
+            delta = -1
+        elif event.num == 5:
+            delta = 1
+        else:
+            delta = -1 if event.delta > 0 else 1
+        first, last = self._canvas.yview()
+        if first <= 0.0 and last >= 1.0:
+            return  # прокручивать нечего
+        self._canvas.yview_scroll(delta, "units")
+
+    @staticmethod
+    def _belongs_to(widget, parent) -> bool:
+        """Является ли виджет потомком parent (для проверки области)."""
+        current = widget
+        while current is not None:
+            if current is parent:
+                return True
+            current = getattr(current, "master", None)
+        return False
 
     # ------------------------------------------------- строки инструментов
     def _add_row(self) -> None:
@@ -597,130 +876,61 @@ class App(ttk.Frame):
                                  if len(self.rows) < MAX_ROWS else "disabled")
 
     # ------------------------------------------------------- загрузка по URL
-    @staticmethod
-    def _download_hint_text() -> str:
-        return ("для VK/YouTube нужен yt-dlp; скачанный файл подставится "
-                "как исходный")
-
-    def _update_download_state(self) -> None:
-        if not hasattr(self, "download_btn"):
+    def _add_download_row(self) -> None:
+        """Кнопка «+»: добавляет ещё одну независимую строку скачивания."""
+        if len(self.download_rows) >= MAX_DOWNLOAD_ROWS:
             return
-        ready = bool(self.download_url_var.get().strip())
-        state = "normal" if ready else "disabled"
-        if str(self.download_btn["state"]) != state:
-            self.download_btn.config(state=state)
-        # Пока список вариантов загружается, кнопку не возвращаем: правка
-        # ссылки в этот момент запустила бы второй запрос к сайту параллельно.
-        if hasattr(self, "formats_btn") and not self._formats_loading:
-            self.formats_btn.config(state="normal" if ready else "disabled")
+        index = len(self.download_rows)
+        # Первая строка остаётся всегда: без неё панель повиснет пустой.
+        removable = bool(self.download_rows)
+        row = DownloadRowPanel(
+            self._downloads_box, self, index,
+            on_remove=(lambda: self._remove_download_row(row))
+            if removable else None)
+        self.download_rows.append(row)
+        self._relayout_download_rows()
 
-    def _paste_download_url(self) -> None:
-        """Берёт ссылку из буфера обмена (если там текст)."""
-        try:
-            text = self.master.clipboard_get().strip()
-        except tk.TclError:
-            text = ""
-        if text:
-            self.download_url_var.set(text.splitlines()[0])
-
-    def load_formats(self) -> None:
-        """Спрашиваем сайт, какие варианты доступны, и заполняем список."""
-        url = self.download_url_var.get().strip()
-        if not url:
+    def _remove_download_row(self, row: DownloadRowPanel) -> None:
+        """Кнопка «×»: убирает строку. Идущую загрузку сначала останавливаем."""
+        if row not in self.download_rows or len(self.download_rows) <= 1:
             return
-        self.formats_btn.config(state="disabled", text="Загрузка…")
-        self._formats_loading = True
-        self._download_options = []
-        self.download_variant_var.set(eng.DOWNLOAD_BEST)
-        self.download_variant_combo.config(values=[eng.DOWNLOAD_BEST])
-        self.cancel_event.clear()
+        row.cancel_event.set()
+        self.download_rows.remove(row)
+        row.destroy()
+        self._relayout_download_rows()
 
-        def _load() -> None:
-            try:
-                options = eng.list_download_formats(
-                    url, self.log, self.cancel_event.is_set)
-                self.log_queue.put(("formats", options))
-            except eng.EngineError as exc:
-                self.log_queue.put(("formats_failed", str(exc)))
-            except Exception as exc:  # noqa: BLE001 - показываем всё в лог
-                self.log_queue.put(("formats_failed",
-                                    f"Непредвиденная ошибка: {exc}"))
+    def _relayout_download_rows(self) -> None:
+        """Заново раскладывает строки скачивания и пересчитывает нумерацию."""
+        for index, row in enumerate(self.download_rows):
+            row.set_index(index)
+            row.grid(row=index, column=0, sticky="ew", pady=2)
+        self._add_download_btn.grid(row=len(self.download_rows), column=0,
+                                    sticky="w", pady=(2, 0))
+        self._add_download_btn.config(
+            state="normal" if len(self.download_rows) < MAX_DOWNLOAD_ROWS
+            else "disabled")
 
-        threading.Thread(target=_load, daemon=True).start()
+    def _download_started(self) -> None:
+        """Счётчик активных загрузок: по нему включается общая полоса прогресса."""
+        self._active_downloads += 1
+        self._sync_progress()
 
-    def _apply_download_formats(self, options: list) -> None:
-        """Заполняет список вариантов; вызывается только из потока Tkinter."""
-        self._formats_loading = False
-        self._download_options = options
-        labels = eng.format_choices(options)
-        self.download_variant_combo.config(values=labels)
-        self.download_variant_var.set(labels[0] if labels else eng.DOWNLOAD_BEST)
-        self.formats_btn.config(state="normal", text="Показать варианты")
-        if not options:
-            self._append_log("Сайт не вернул список вариантов — "
-                             "будет скачано лучшее доступное")
+    def _download_finished(self) -> None:
+        self._active_downloads = max(0, self._active_downloads - 1)
+        self._sync_progress()
 
-    def _download_extension(self) -> str:
-        """Расширение файла по умолчанию: берём из варианта сайта."""
-        option = eng.find_format(self._download_options,
-                                 self.download_variant_var.get().strip())
-        if option is not None and option.ext:
-            return option.ext
-        return "mp4"
+    def cancel_downloads(self) -> None:
+        """Отменяет все активные загрузки (кнопка «Отмена» внизу окна)."""
+        for row in self.download_rows:
+            if row.is_busy():
+                row.cancel_event.set()
+                row.set_status("отмена…")
 
-    def _download_default_name(self) -> str:
-        return os.path.join(self._home_dir(),
-                            "download." + self._download_extension())
-
-    def _pick_download_target(self) -> None:
-        fmt = self._download_extension()
-        initial = self.download_target_var.get() or self._download_default_name()
-        path = filedialog.asksaveasfilename(
-            title="Куда сохранить загруженный файл",
-            initialdir=os.path.dirname(initial) or self._home_dir(),
-            initialfile=os.path.basename(initial),
-            defaultextension="." + fmt,
-            filetypes=FILE_TYPES)
-        if path:
-            self.download_target_var.set(path)
-
-    def start_download(self) -> None:
-        if self.worker and self.worker.is_alive():
-            return
-        url = self.download_url_var.get().strip()
-        if not url:
-            messagebox.showerror("Ошибка", "Укажите ссылку для загрузки")
-            return
-        variant = self.download_variant_var.get().strip()
-        target = self.download_target_var.get().strip() or self._download_default_name()
-        # Параметры скачивания считаем здесь, в потоке Tkinter: они зависят от
-        # выбранного варианта, а список вариантов в рабочем потоке менять нельзя.
-        option = eng.find_format(self._download_options, variant)
-        format_spec, merge_ext, remux_ext = eng.plan_download(option, target)
-
-        self._set_busy(True)
-        self.download_btn.config(state="disabled")
-        self.cancel_event.clear()
-        self.log("=" * 68)
-        self.log(f"Загрузка: {url}")
-        self.worker = threading.Thread(
-            target=self._download_worker,
-            args=(url, format_spec, merge_ext, remux_ext, target),
-            daemon=True)
-        self.worker.start()
-
-    def _download_worker(self, url: str, format_spec: str, merge_ext: str,
-                         remux_ext: str, target: str) -> None:
-        try:
-            path = eng.download_media(
-                url, target, format_spec, merge_ext, remux_ext, self.log,
-                self.cancel_event.is_set)
-            self.log_queue.put(("downloaded", path))
-        except eng.EngineError as exc:
-            self.log_queue.put(("cancel" if isinstance(exc, eng.CancelledError)
-                                else "error", str(exc)))
-        except Exception as exc:  # noqa: BLE001 - показываем всё в лог
-            self.log_queue.put(("error", f"Непредвиденная ошибка: {exc}"))
+    def _downloaded_paths(self) -> list:
+        """Пути успешно скачанных файлов — они подставляются как исходники."""
+        return [row.job.downloaded_path for row in self.download_rows
+                if row.job and row.job.status == "done"
+                and row.job.downloaded_path]
 
     # ----------------------------------------------------------- выбор файлов
     @staticmethod
@@ -909,16 +1119,33 @@ class App(ttk.Frame):
 
     def cancel(self) -> None:
         self.cancel_event.set()
+        self.cancel_downloads()
         self.log("Отмена… дожидаюсь завершения ffmpeg")
+
+    def _sync_progress(self) -> None:
+        """Одна полоса на все задачи: крутим её, пока жив хоть один поток.
+
+        Загрузки теперь независимы от цепочки преобразования, поэтому просто
+        «stop в _set_busy» остановил бы полосу, когда остальные закачки ещё
+        работают.
+        """
+        busy = self._active_downloads > 0 or bool(
+            self.worker and self.worker.is_alive())
+        if busy and not self._progress_running:
+            self.progress.start(12)
+            self._progress_running = True
+        elif not busy and self._progress_running:
+            self.progress.stop()
+            self._progress_running = False
 
     def _set_busy(self, busy: bool) -> None:
         if busy:
-            self.progress.start(12)
+            self._sync_progress()
             self.run_btn.config(state="disabled")
             self.cancel_btn.config(state="normal")
         else:
-            self.progress.stop()
             self.cancel_btn.config(state="disabled")
+            self._sync_progress()
             self._update_run_state()
 
     # ------------------------------------------------------------------ лог
@@ -928,9 +1155,10 @@ class App(ttk.Frame):
     def _drain_log(self) -> None:
         try:
             for _ in range(200):
-                kind, payload = self.log_queue.get_nowait()
+                message = self.log_queue.get_nowait()
+                kind = message[0]
                 if kind == "line":
-                    self._append_log(payload)
+                    self._append_log(message[1])
                 elif kind == "done":
                     self._set_busy(False)
                     self._append_log("✓ Преобразование завершено")
@@ -939,25 +1167,38 @@ class App(ttk.Frame):
                     self._append_log("✗ Отменено")
                 elif kind == "error":
                     self._set_busy(False)
-                    self._update_download_state()
-                    self._append_log("✗ " + (payload or ""))
-                    messagebox.showerror("Ошибка", payload or "Неизвестная ошибка")
+                    self._append_log("✗ " + (message[1] or ""))
+                    messagebox.showerror("Ошибка",
+                                         message[1] or "Неизвестная ошибка")
                 elif kind == "formats":
-                    self._apply_download_formats(payload)
+                    row, options = message[1], message[2]
+                    if row in self.download_rows:
+                        row.apply_formats(options)
                 elif kind == "formats_failed":
-                    self.formats_btn.config(state="normal",
-                                            text="Показать варианты")
-                    self._formats_loading = False
-                    self._append_log("✗ " + (payload or ""))
-                    messagebox.showerror("Ошибка", payload or "Неизвестная ошибка")
-                elif kind == "downloaded":
-                    self._set_busy(False)
-                    self.download_btn.config(state="normal")
-                    self._append_log("✓ Загрузка завершена")
-                    # Автоподстановка скачанного файла как исходника.
-                    self.source_var.set(payload)
-                    self.info_var.set("загружен и подставлен как исходный файл")
-                    self._update_run_state()
+                    row, text = message[1], message[2]
+                    if row in self.download_rows:
+                        row.formats_failed(text or "Не удалось получить варианты")
+                    self._append_log("✗ " + (text or ""))
+                    messagebox.showerror("Ошибка", text or "Неизвестная ошибка")
+                elif kind == "download_row":
+                    row, job = message[1], message[2]
+                    if row in self.download_rows:
+                        row.apply_result(job)
+                    self._download_finished()
+                    if job.status == "done":
+                        self._append_log(f"✓ Загрузка завершена: "
+                                         f"{job.downloaded_path}")
+                        # Первый скачанный файл становится исходным автоматически:
+                        # обычно пользователь сразу хочет его обработать.
+                        if not self.source_var.get().strip():
+                            self.source_var.set(job.downloaded_path)
+                            self.info_var.set(
+                                "загружен и подставлен как исходный файл")
+                            self._update_run_state()
+                    else:
+                        self._append_log("✗ Загрузка не удалась: "
+                                         + (job.error or "ошибка"))
+                        messagebox.showerror("Ошибка", job.error or "Загрузка не удалась")
         except queue.Empty:
             pass
         finally:
