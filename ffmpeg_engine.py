@@ -5,11 +5,13 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import urllib.request
 import urllib.error
 from dataclasses import dataclass, field
@@ -574,6 +576,91 @@ def _download_direct(url: str, output_path: str,
 
     log(f"Загружено: {output_path}")
     return output_path
+
+
+# --------------------------------------------------------------------------- #
+# Параллельные загрузки
+# --------------------------------------------------------------------------- #
+
+
+@dataclass
+class DownloadRow:
+    """Данные одной строки скачивания."""
+    url: str = ""
+    format_spec: str = ""
+    merge_ext: str = ""
+    remux_ext: str = ""
+    output_path: str = ""
+    # Состояние: "idle" | "downloading" | "done" | "error"
+    status: str = "idle"
+    error: str = ""
+    downloaded_path: str = ""
+    # Список вариантов, загруженных через yt-dlp
+    options: List[FormatOption] = field(default_factory=list)
+    variant_label: str = DOWNLOAD_BEST
+
+
+def download_many(
+    rows: List[DownloadRow],
+    log: LogCallback,
+    should_cancel: Optional[CancelCheck] = None,
+    max_workers: int = 4,
+) -> List[DownloadRow]:
+    """Скачать несколько файлов параллельно.
+
+    Каждая строка обрабатывается в отдельном потоке. Лог пишется с префиксом
+    «[N]», чтобы строки разных загрузок не смешивались. Возвращает список
+    строк с обновлёнными полями ``status``, ``downloaded_path`` и ``error``.
+    """
+    lock = threading.Lock()
+
+    def _prefixed_log(prefix: str, msg: str) -> None:
+        log(f"[{prefix}] {msg}")
+
+    def _worker(index: int, row: DownloadRow) -> None:
+        row_log = lambda msg: _prefixed_log(str(index + 1), msg)
+        run_download_row(row, row_log, should_cancel)
+
+    # Запускаем потоки — каждая загрузка независима.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futures = [pool.submit(_worker, i, row) for i, row in enumerate(rows)]
+        for fut in concurrent.futures.as_completed(futures):
+            fut.result()  # броснет исключение, если worker упал не через except
+
+    return rows
+
+
+def run_download_row(row: DownloadRow,
+                     log: LogCallback,
+                     should_cancel: Optional[CancelCheck] = None) -> DownloadRow:
+    """Скачать одну строку, обновив её статус. Никогда не бросает EngineError.
+
+    Отдельная функция потому, что в GUI каждая строка запускается своей
+    кнопкой и живёт в своём потоке: ошибка одной загрузки не должна мешать
+    остальным и не должна превращаться в трассировку Python в рабочем потоке.
+    """
+    try:
+        if should_cancel and should_cancel():
+            row.status = "error"
+            row.error = "Отменено"
+            return row
+        row.status = "downloading"
+        row.error = ""
+        path = download_media(
+            row.url, row.output_path, row.format_spec, row.merge_ext,
+            row.remux_ext, log, should_cancel)
+        row.status = "done"
+        row.downloaded_path = path
+    except CancelledError:
+        row.status = "error"
+        row.error = "Отменено"
+    except EngineError as exc:
+        row.status = "error"
+        row.error = str(exc)
+    except Exception as exc:  # noqa: BLE001 - статус строки важнее стека
+        row.status = "error"
+        row.error = f"Непредвиденная ошибка: {exc}"
+    return row
 
 
 # --------------------------------------------------------------------------- #

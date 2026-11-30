@@ -45,9 +45,13 @@ class TestGui(unittest.TestCase):
         self.root.update()
 
     def tearDown(self):
+        self.ui.cancel()
         if self.ui.worker and self.ui.worker.is_alive():
-            self.ui.cancel()
             self.ui.worker.join(timeout=10)
+        for row in getattr(self.ui, "download_rows", []):
+            row.cancel_event.set()
+            if row.worker and row.worker.is_alive():
+                row.worker.join(timeout=10)
         self.ui.shutdown()
         self.root.destroy()
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -57,7 +61,9 @@ class TestGui(unittest.TestCase):
         deadline = time.time() + timeout
         while time.time() < deadline:
             self.root.update()
-            if not (self.ui.worker and self.ui.worker.is_alive()):
+            downloading = any(row.worker and row.worker.is_alive()
+                              for row in getattr(self.ui, "download_rows", []))
+            if not (self.ui.worker and self.ui.worker.is_alive()) and not downloading:
                 time.sleep(0.2)
                 self.root.update()
                 return
@@ -295,50 +301,130 @@ class TestGui(unittest.TestCase):
         step = row.build_step()
         self.assertEqual(step.files, [])
 
-    # ------------------------------------------------- панель «Скачать по ссылке»
-    def test_download_button_disabled_without_url(self):
-        self.assertEqual(str(self.ui.download_btn["state"]), "disabled")
-        self.ui.download_url_var.set("https://vk.com/video1")
-        self.assertEqual(str(self.ui.download_btn["state"]), "normal")
+    # ------------------------------------------------------------ прокрутка
+    def test_scroll_area_exists(self):
+        """Верхняя часть окна живёт в canvas с ползунком справа."""
+        self.assertIsInstance(self.ui._canvas, tk.Canvas)
+        self.assertEqual(str(self.ui._vscroll.cget("orient")), "vertical")
 
-    def test_download_panel_has_no_audio_controls(self):
+    def test_scrollregion_grows_with_tool_rows(self):
+        """Чем больше инструментов, тем выше прокручиваемая область."""
+        self.root.update()
+        before = self.ui._canvas.bbox("all")[3]
+        for _ in range(6):
+            self.ui._add_row()
+        self.root.update()
+        after = self.ui._canvas.bbox("all")[3]
+        self.assertGreater(after, before,
+                           "область прокрутки не выросла вместе с инструментами")
+
+    def test_mousewheel_scrolls_page(self):
+        """Колесо над обычным полем прокручивает страницу."""
+        self.root.geometry("900x400")
+        for _ in range(8):
+            self.ui._add_row()
+        self.root.update()
+        self.ui._canvas.yview_moveto(0.0)
+        self.root.update()
+        start = self.ui._canvas.yview()[0]
+        self.ui._on_mousewheel(type("E", (), {
+            "widget": self.ui.rows[0].combo, "delta": -120, "num": 0})())
+        self.root.update()
+        self.assertGreater(self.ui._canvas.yview()[0], start,
+                           "колесо не прокрутило страницу")
+
+    def test_mousewheel_inside_log_does_not_scroll_page(self):
+        """Над журналом колесо листает журнал, а не всю страницу."""
+        self.root.geometry("900x400")
+        for _ in range(8):
+            self.ui._add_row()
+        self.root.update()
+        self.ui._canvas.yview_moveto(0.5)
+        self.root.update()
+        position = self.ui._canvas.yview()[0]
+        self.ui._on_mousewheel(type("E", (), {
+            "widget": self.ui.log_text, "delta": -120, "num": 0})())
+        self.root.update()
+        self.assertEqual(self.ui._canvas.yview()[0], position)
+
+    def test_scroll_region_not_moved_when_nothing_to_scroll(self):
+        """Если содержимое помещается целиком, колесо ничего не сдвигает."""
+        self.root.geometry("1200x1400")
+        self.root.update()
+        if self.ui._canvas.yview()[1] < 1.0:
+            self.skipTest("содержимое всё равно не помещается")
+        self.ui._on_mousewheel(type("E", (), {
+            "widget": self.ui.rows[0].combo, "delta": -120, "num": 0})())
+        self.root.update()
+        self.assertEqual(self.ui._canvas.yview()[0], 0.0)
+
+    # ------------------------------------------------- панель «Скачать по ссылке»
+    def test_download_panel_has_rows(self):
+        """По умолчанию видна одна строка скачивания, есть кнопка «+»."""
+        self.assertEqual(len(self.ui.download_rows), 1)
+        self.assertIsNotNone(self.ui._add_download_btn)
+
+    def test_add_download_row(self):
+        """Кнопка «+» добавляет строку, «×» — убирает."""
+        self.ui._add_download_row()
+        self.assertEqual(len(self.ui.download_rows), 2)
+        self.assertEqual(self.ui.download_rows[1].title.cget("text"),
+                         "Ссылка 2:")
+        # У добавленной строки есть кнопка «×»
+        self.assertIsNotNone(self.ui.download_rows[1].remove_btn)
+        # У первой — нет
+        self.assertIsNone(self.ui.download_rows[0].remove_btn)
+        self.ui._remove_download_row(self.ui.download_rows[1])
+        self.assertEqual(len(self.ui.download_rows), 1)
+
+    def test_download_row_has_no_audio_controls(self):
         """Формат и качество звука задаёт сайт — отдельных полей больше нет."""
         for name in ("download_audio_fmt_var", "download_audio_fmt_combo",
                      "download_audio_quality_var", "download_audio_quality_combo"):
             self.assertFalse(hasattr(self.ui, name), name)
 
     def test_download_formats_include_video_and_audio(self):
-        values = list(self.ui.download_variant_combo["values"])
+        row = self.ui.download_rows[0]
+        values = list(row.variant_combo["values"])
         self.assertIn(eng.DOWNLOAD_BEST, values)
 
     def test_download_result_becomes_source_file(self):
         """Скачанный файл должен подставиться в поле «Исходный файл»."""
         downloaded = os.path.join(self.tmp, "from_net.mp4")
         shutil.copyfile(self.source, downloaded)
-        self.ui.log_queue.put(("downloaded", downloaded))
+        row = self.ui.download_rows[0]
+        job = eng.DownloadRow(url="http://x", output_path=downloaded,
+                              status="done", downloaded_path=downloaded)
+        # Сообщение кладём в очередь как это делает рабочий поток строки.
+        self.ui._active_downloads = 1
+        self.ui.log_queue.put(("download_row", row, job))
         self.ui._drain_log()
         self.assertEqual(self.ui.source_var.get(), downloaded)
         self.assertIn("загружен", self.ui.info_var.get())
 
-    def test_download_worker_reports_error_without_crash(self):
-        """Ошибка движка показывается messagebox'ом, а не роняет окно."""
+    def test_download_row_error_without_crash(self):
+        """Ошибка движка показывается в статусе строки, а не роняет окно."""
         shown = []
         original = app_mod.messagebox.showerror
         app_mod.messagebox.showerror = lambda *a, **k: shown.append(a)
-        original_download = eng.download_media
-        eng.download_media = lambda *a, **k: (_ for _ in ()).throw(
-            eng.EngineError("yt-dlp не установлен"))
+        original_run = eng.run_download_row
+        def _throw(row, *a, **k):
+            row.status = "error"
+            row.error = "yt-dlp не установлен"
+            return row
+        eng.run_download_row = _throw
         try:
-            self.ui.download_url_var.set("https://vk.com/video1")
-            self.ui.download_target_var.set(os.path.join(self.tmp, "x.mp4"))
-            self.ui.start_download()
+            row = self.ui.download_rows[0]
+            row.url_var.set("https://vk.com/video1")
+            row.target_var.set(os.path.join(self.tmp, "x.mp4"))
+            row.start_download()
             self.wait(timeout=15)
         finally:
-            eng.download_media = original_download
+            eng.run_download_row = original_run
             app_mod.messagebox.showerror = original
         self.assertTrue(shown, "ошибка не показана")
         self.assertIn("yt-dlp", shown[0][1])
-        self.assertEqual(str(self.ui.download_btn["state"]), "normal")
+        self.assertEqual(str(row.download_btn["text"]), "Скачать")
 
 
 if __name__ == "__main__":
