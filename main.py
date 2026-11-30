@@ -12,7 +12,8 @@ import queue
 import subprocess
 import threading
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, font as tkfont, messagebox, ttk
+from urllib.parse import unquote, urlparse
 
 import ffmpeg_engine as eng
 
@@ -32,6 +33,10 @@ TOOL_CHOICES = [EMPTY_TOOL, *TOOLS]
 
 # Разумный предел: больше десяти строк скачивания в одной панели уже нечитаемо.
 MAX_DOWNLOAD_ROWS = 10
+
+# Сколько строк журнала видно при запуске. Дальше высоту журнала задаёт
+# пользователь, перетаскивая разделитель между панелями и журналом.
+LOG_DEFAULT_LINES = 5
 
 # Вариант «Конечного формата»: картинку выкинуть, оставить только звук.
 # Пустое значение понимает движок (см. eng.AUDIO_ONLY_FORMAT).
@@ -678,12 +683,17 @@ class App(ttk.Frame):
         ttk.Label(self, text="FFmpeg: пакетное преобразование медиа",
                   style="Title.TLabel").grid(row=0, column=0, sticky="w")
 
+        # --- перетаскиваемый разделитель: пользователь сам решает, сколько
+        # места отдать панелям, а сколько — журналу. Раньше пропорция была
+        # жёстко задана весами строк грида и менялась только правкой кода.
+        self._paned = ttk.Panedwindow(self, orient="vertical")
+        self._paned.grid(row=1, column=0, sticky="nsew", pady=(8, 4))
+
         # --- прокручиваемая область: все панели, которые могут разрастись
         # (строки скачивания и строки инструментов), живут внутри canvas с
         # ползунком справа и прокруткой колесом мыши. Кнопки и журнал
         # закреплены вне скролла — они всегда на виду.
-        scroll_area = ttk.Frame(self)
-        scroll_area.grid(row=1, column=0, sticky="nsew", pady=(8, 4))
+        scroll_area = ttk.Frame(self._paned)
         scroll_area.columnconfigure(0, weight=1)
         scroll_area.rowconfigure(0, weight=1)
         self._canvas = tk.Canvas(scroll_area, highlightthickness=0, bd=0)
@@ -697,6 +707,7 @@ class App(ttk.Frame):
                                                        anchor="nw")
         body.bind("<Configure>", self._on_body_configure)
         self._canvas.bind("<Configure>", self._on_canvas_configure)
+        self._paned.add(scroll_area, weight=3)
 
         # --- загрузка по ссылке (отдельные строки, каждая — своя закачка)
         download_box = ttk.Labelframe(
@@ -722,13 +733,17 @@ class App(ttk.Frame):
         input_box.grid(row=1, column=0, sticky="ew", pady=(8, 4))
         input_box.columnconfigure(0, weight=1)
         self.source_var = tk.StringVar()
-        ttk.Entry(input_box, textvariable=self.source_var).grid(
-            row=0, column=0, sticky="ew", padx=(0, 6))
+        self.source_var_entry = ttk.Entry(input_box,
+                                          textvariable=self.source_var)
+        self.source_var_entry.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+        ttk.Button(input_box, text="Вставить", width=9,
+                   command=self.paste_source).grid(row=0, column=1,
+                                                   padx=(0, 6))
         ttk.Button(input_box, text="Поиск…", width=10,
-                   command=self.pick_source).grid(row=0, column=1)
+                   command=self.pick_source).grid(row=0, column=2)
         self.info_var = tk.StringVar(value="файл не выбран")
         ttk.Label(input_box, textvariable=self.info_var,
-                  style="Hint.TLabel").grid(row=1, column=0, columnspan=2,
+                  style="Hint.TLabel").grid(row=1, column=0, columnspan=3,
                                             sticky="w", pady=(4, 0))
 
         # --- инструменты
@@ -753,7 +768,21 @@ class App(ttk.Frame):
 
         body.columnconfigure(0, weight=1)
 
-        # --- кнопки (вне скролла: всегда на виду)
+        # --- лог (второй pane разделителя: высоту задаёт пользователь мышью)
+        self._log_box = ttk.Labelframe(self._paned, text="Журнал")
+        log_box = self._log_box
+        log_box.columnconfigure(0, weight=1)
+        log_box.rowconfigure(0, weight=1)
+        self.log_text = tk.Text(log_box, height=LOG_DEFAULT_LINES, wrap="word",
+                                background="#1e1f22", foreground="#d7dae0",
+                                insertbackground="#d7dae0", relief="flat")
+        scroll = ttk.Scrollbar(log_box, command=self.log_text.yview)
+        self.log_text.config(yscrollcommand=scroll.set, state="disabled")
+        self.log_text.grid(row=0, column=0, sticky="nsew")
+        scroll.grid(row=0, column=1, sticky="ns")
+        self._paned.add(log_box, weight=2)
+
+        # --- кнопки (вне скролла и вне разделителя: всегда на виду)
         buttons = ttk.Frame(self)
         buttons.grid(row=2, column=0, sticky="ew", pady=(4, 6))
         self.run_btn = ttk.Button(buttons, text="Преобразовать",
@@ -768,22 +797,15 @@ class App(ttk.Frame):
         self.progress.grid(row=0, column=3, sticky="ew")
         buttons.columnconfigure(3, weight=1)
 
-        # --- лог (вне скролла: своя прокрутка внутри текста)
-        log_box = ttk.Labelframe(self, text="Журнал")
-        log_box.grid(row=3, column=0, sticky="nsew", pady=(4, 0))
-        log_box.columnconfigure(0, weight=1)
-        log_box.rowconfigure(0, weight=1)
-        self.log_text = tk.Text(log_box, height=7, wrap="word",
-                                background="#1e1f22", foreground="#d7dae0",
-                                insertbackground="#d7dae0", relief="flat")
-        scroll = ttk.Scrollbar(log_box, command=self.log_text.yview)
-        self.log_text.config(yscrollcommand=scroll.set, state="disabled")
-        self.log_text.grid(row=0, column=0, sticky="nsew")
-        scroll.grid(row=0, column=1, sticky="ns")
-
         self.grid_columnconfigure(0, weight=1)
-        self.grid_rowconfigure(1, weight=3)
-        self.grid_rowconfigure(3, weight=2)
+        self.grid_rowconfigure(1, weight=1)
+
+        # Стартовую позицию разделителя выставляем, как только окно получит
+        # настоящий размер: после first-layout, а не в after_idle (в момент
+        # idle-задачи высота панели ещё равна 1, и расчёт не имеет смысла).
+        self._sash_ready = False
+        self._paned.bind("<Configure>", self._on_paned_configure)
+        self.after_idle(self._init_sash)
 
         # Колесо мыши: bind_all ловит событие на любом дочернем виджете
         # (поля, списки, фреймы), поэтому прокрутка работает по всему окну.
@@ -794,6 +816,51 @@ class App(ttk.Frame):
         self._update_run_state()
 
     # ----------------------------------------------------- прокрутка окна
+    def _on_paned_configure(self, event) -> None:
+        """Первый настоящий размер панели — самое время поставить разделитель.
+
+        <Configure> приходит уже с реальной высотой (в отличие от after_idle,
+        где высота ещё 1), поэтому стартовая позиция считается верно. Флаг
+        не даёт перезаписать позицию, которую пользователь потом выберет сам.
+        """
+        if self._sash_ready or event.height <= 1:
+            return
+        self._init_sash()
+
+    def _init_sash(self) -> None:
+        """Ставит разделитель так, чтобы журналу досталось LOG_DEFAULT_LINES строк.
+
+        Высота строки Text известна только после первой раскладки. Если окно
+        слишком низкое, делим пополам — разделитель всё равно останется
+        перетаскиваемым.
+        """
+        try:
+            self._paned.update_idletasks()
+            height = self._paned.winfo_height()
+            if height <= 1:
+                return
+            # Берём именно требуемую (минимальную) высоту журнала: она равна
+            # LOG_DEFAULT_LINES строкам текста плюс рамка и заголовок панели.
+            # Фактическая высота уже растянута разделителем и для расчёта
+            # стартовой позиции не годится.
+            wanted = self._log_box.winfo_reqheight()
+            position = height - wanted
+            # Оставляем место обеим половинам, иначе разделитель «уедет» в край.
+            position = max(60, min(position, height - 60))
+            self._paned.sashpos(0, position)
+            self._sash_ready = True
+        except tk.TclError:  # окно ещё не готово — оставляем раскладку по весам
+            pass
+
+    def _log_line_height(self) -> int:
+        """Высота одной строки текста журнала в пикселях."""
+        font = self.log_text.cget("font")
+        try:
+            metrics = tkfont.Font(font=font).metrics("linespace")
+        except (tk.TclError, AttributeError):
+            metrics = 0
+        return metrics or 15
+
     def _on_body_configure(self, _event=None) -> None:
         """Высота внутреннего фрейма меняется — обновляем область прокрутки."""
         self._canvas.configure(scrollregion=self._canvas.bbox("all"))
@@ -950,6 +1017,41 @@ class App(ttk.Frame):
             return
         # Проверка файла запустится по изменению значения (см. _on_source_change).
         self.source_var.set(path)
+
+    def paste_source(self) -> None:
+        """Вставляет путь к файлу из буфера обмена.
+
+        Проверку файла делать не нужно: поле уже слушает изменения
+        (см. `_on_source_change`), поэтому длительность и дорожки подтянутся
+        сами, а на несуществующий путь появится «файл не найден».
+        """
+        try:
+            text = self.master.clipboard_get()
+        except tk.TclError:
+            return
+        path = self._clean_pasted_path(text)
+        if path:
+            self.source_var.set(path)
+
+    @staticmethod
+    def _clean_pasted_path(text: str) -> str:
+        """Приводит скопированный путь к виду, понятному программе.
+
+        Файловые менеджеры кладут в буфер `file:///home/u/%D0%92…`, терминал —
+        строку в кавычках, а иногда копируется несколько строк сразу. Всё это
+        надо свести к обычному локальному пути.
+        """
+        for line in (text or "").splitlines():
+            candidate = line.strip().strip("'\"").strip()
+            if candidate:
+                break
+        else:
+            return ""
+        if candidate.lower().startswith("file://"):
+            # file:///home/u/a.mp4 → /home/u/a.mp4 (с раскодированием %20 и т.п.)
+            parsed = urlparse(candidate)
+            candidate = unquote(parsed.path) or unquote(candidate[7:])
+        return candidate
 
     def _inspect_source(self, path: str, silent: bool = False) -> None:
         try:
