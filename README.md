@@ -1,4 +1,4 @@
-# FFMW
+# FFMW - FFmpeg Media Wizard
 
 ![Иконка FFMW](ffmw.svg)
 
