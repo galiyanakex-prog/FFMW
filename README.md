@@ -155,7 +155,7 @@ rm ~/.local/share/applications/ffmw.desktop
 python3 build_deb.py
 ```
 
-В папке `deb/` появится `ffmw_1.3.0-1_all.deb`. Он устанавливает:
+В папке `deb/` появится `ffmw_1.4.0-1_all.deb`. Он устанавливает:
 
 | Что | Куда |
 |---|---|
@@ -172,13 +172,13 @@ Traceback. Поддерживает `--check` для проверки окруж
 Установка:
 
 ```bash
-sudo apt install ./deb/ffmw_1.3.0-1_all.deb
+sudo apt install ./deb/ffmw_1.4.0-1_all.deb
 ```
 
 или
 
 ```bash
-sudo dpkg -i deb/ffmw_1.3.0-1_all.deb
+sudo dpkg -i deb/ffmw_1.4.0-1_all.deb
 ```
 
 После установки программу можно запустить из меню или командой:
@@ -775,10 +775,9 @@ FFMW/
 ├── ffmw.svg               # иконка
 ├── LICENSE                  # полный текст GNU GPL v3
 ├── deb/
-│   └── ffmw_1.3.0-1_all.deb   # готовый пакет Debian (собирается build_deb.py)
+│   └── ffmw_1.4.0-1_all.deb   # готовый пакет Debian (собирается build_deb.py)
 ├── docker/                  # Docker-образ для запуска без установки Python
 ├── other/                   # не нужно для работы программы
-│   ├── ref.py               # черновик-заметка, не исполняемый код
 │   ├── task.txt             # исходное задание (задача 2 выполнена)
 │   └── отчёты/              # служебные логи
 └── README.md              # этот файл
@@ -787,8 +786,6 @@ FFMW/
 - `main.py` — единственное место, где используется Tkinter.
 - `ffmpeg_engine.py` можно импортировать в обычный Python-скрипт и строить
   команды без графического интерфейса.
-- `other/ref.py` — учебный набросок формы, оставлен для истории; программа его
-  не использует.
 
 ---
 
