@@ -57,11 +57,12 @@ class RowPanel(ttk.Frame):
     """
 
     def __init__(self, master, index: int, on_change, on_pick_file,
-                 on_remove=None) -> None:
+                 on_remove=None, on_record=None) -> None:
         super().__init__(master, style="Row.TFrame")
         self.index = index
         self._on_change = on_change
         self._on_pick_file = on_pick_file
+        self._on_record_cb = on_record
 
         self.var = tk.StringVar(value=EMPTY_TOOL)
         self.frames: dict[str, ttk.Frame] = {}
@@ -436,9 +437,36 @@ class RowPanel(ttk.Frame):
                        "браузере или плеере. Запись идёт в реальном времени.",
                   style="Hint.TLabel").grid(row=6, column=0, columnspan=4,
                                             sticky="w", pady=(6, 0))
+
+        # Запись запускается своей кнопкой: она идёт в реальном времени и не
+        # может ждать очереди шагов «Преобразовать».
+        buttons = ttk.Frame(frame)
+        buttons.grid(row=7, column=0, columnspan=4, sticky="w", pady=(6, 0))
+        self.record_btn = ttk.Button(
+            buttons, text="● Начать запись", width=18,
+            command=lambda: self._on_record(True))
+        self.record_btn.grid(row=0, column=0)
+        self.record_stop_btn = ttk.Button(
+            buttons, text="■ Стоп", width=10, state="disabled",
+            command=lambda: self._on_record(False))
+        self.record_stop_btn.grid(row=0, column=1, padx=(6, 0))
+        self.record_status = ttk.Label(buttons, text="", style="Hint.TLabel")
+        self.record_status.grid(row=0, column=2, padx=(10, 0))
+
         self._refresh_record_sources()
         self._sync_record_mode()
         self.frames["Запись звука"] = frame
+
+    def _on_record(self, start: bool) -> None:
+        if self._on_record_cb is None:
+            return
+        self._on_record_cb(self, start)
+
+    def set_recording(self, active: bool, status: str = "") -> None:
+        """Переключает кнопки записи и показывает состояние."""
+        self.record_btn.config(state="disabled" if active else "normal")
+        self.record_stop_btn.config(state="normal" if active else "disabled")
+        self.record_status.config(text=status)
 
     def _refresh_record_sources(self) -> None:
         """Заполняет список источников и гасит его, если записи нет."""
@@ -768,6 +796,12 @@ class App(ttk.Frame):
         self._active_downloads = 0
         self._progress_running = False
 
+        # Запись звука идёт своим потоком: она длится в реальном времени и не
+        # должна занимать очередь шагов «Преобразовать».
+        self.record_thread: threading.Thread | None = None
+        self.record_event = threading.Event()
+        self.record_row = None
+
         self._setup_style()
         self._build_ui()
         self.rows[0].var.set("Обрезка")
@@ -800,6 +834,8 @@ class App(ttk.Frame):
         """Останавливает цикл журнала перед уничтожением окна."""
         self._alive = False
         self.cancel_event.set()
+        # Запись может идти минутами: без остановки поток переживёт окно.
+        self.record_event.set()
         self.cancel_downloads()
         for job in (self._after_id, self._inspect_job):
             if job is None:
@@ -1056,7 +1092,8 @@ class App(ttk.Frame):
         row = RowPanel(
             self._tools_box, index, self._update_run_state,
             self.pick_extra_file,
-            on_remove=(lambda: self._remove_row(row)) if removable else None)
+            on_remove=(lambda: self._remove_row(row)) if removable else None,
+            on_record=self._toggle_record)
         self.rows.append(row)
         # Строка могла появиться уже после выбора исходника — передаём ей
         # известные дорожки, иначе списки качества будут неактуальны.
@@ -1265,6 +1302,73 @@ class App(ttk.Frame):
                                           initialdir=self._home_dir(),
                                           filetypes=FILE_TYPES)
 
+    # -------------------------------------------------------------- запись
+    def _toggle_record(self, row, start: bool) -> None:
+        """Кнопки «Начать запись» / «Стоп» в строке инструмента."""
+        if start:
+            self.start_recording(row)
+        else:
+            self.stop_recording()
+
+    def start_recording(self, row) -> None:
+        if self.record_thread and self.record_thread.is_alive():
+            return
+        try:
+            step = row.build_step()
+            if not isinstance(step, eng.RecordStep):
+                raise eng.EngineError("Выберите инструмент «Запись звука»")
+            target = self._record_target(row)
+        except eng.EngineError as exc:
+            messagebox.showerror("Ошибка", str(exc))
+            return
+
+        self.record_row = row
+        self.record_event.clear()
+        row.set_recording(True, "● идёт запись…")
+        self.log("=" * 68)
+        self.log(f"Запись звука → {os.path.basename(target)}")
+        self.log(f"Источник: {step.source or eng.default_monitor_source()}")
+        self.progress.start(12)
+        self.record_thread = threading.Thread(
+            target=self._record_worker, args=(step, target), daemon=True)
+        self.record_thread.start()
+
+    def _record_target(self, row) -> str:
+        """Куда писать: поле результата, а если оно занято — рядом с ним.
+
+        Запись не должна затирать результат преобразования, поэтому при
+        совпадении имён добавляется «_rec».
+        """
+        target = self.target_var.get().strip()
+        if target:
+            base, ext = os.path.splitext(target)
+            if ext.lower() not in (".mp3", ".wav", ".flac", ".ogg"):
+                ext = ".mp3"
+            return f"{base}{ext}"
+        folder = self._home_dir()
+        return os.path.join(folder, "recording.mp3")
+
+    def _record_worker(self, step, target: str) -> None:
+        try:
+            eng.record_audio(target, step, self.log,
+                             self.record_event.is_set)
+            self.log_queue.put(("record_done", target))
+        except eng.EngineError as exc:
+            kind = "record_cancel" if isinstance(exc, eng.CancelledError) else "record_error"
+            self.log_queue.put((kind, str(exc)))
+
+    def stop_recording(self) -> None:
+        if self.record_thread and self.record_thread.is_alive():
+            self.record_event.set()
+            self.log("Останавливаю запись…")
+
+    def _finish_record(self) -> None:
+        """Возвращает интерфейс в обычное состояние после записи."""
+        self._set_busy(False)
+        if self.record_row is not None:
+            self.record_row.set_recording(False, "")
+            self.record_row = None
+
     def pick_target(self) -> None:
         steps = self._collect_steps(strict=False)
         ext = eng.output_extension([s for s in steps if s],
@@ -1362,6 +1466,7 @@ class App(ttk.Frame):
 
     def cancel(self) -> None:
         self.cancel_event.set()
+        self.record_event.set()
         self.cancel_downloads()
         self.log("Отмена… дожидаюсь завершения ffmpeg")
 
@@ -1412,6 +1517,22 @@ class App(ttk.Frame):
                     self._set_busy(False)
                     self._append_log("✗ " + (message[1] or ""))
                     messagebox.showerror("Ошибка",
+                                         message[1] or "Неизвестная ошибка")
+                elif kind == "record_done":
+                    self._finish_record()
+                    self._append_log(f"✓ Запись сохранена: {message[1]}")
+                    # Записанный файл сразу становится исходным: обычно его
+                    # хотят обработать дальше.
+                    self.source_var.set(message[1])
+                    self.info_var.set("запись подставлена как исходный файл")
+                    self._update_run_state()
+                elif kind == "record_cancel":
+                    self._finish_record()
+                    self._append_log("✗ Запись отменена")
+                elif kind == "record_error":
+                    self._finish_record()
+                    self._append_log("✗ " + (message[1] or ""))
+                    messagebox.showerror("Ошибка записи",
                                          message[1] or "Неизвестная ошибка")
                 elif kind == "formats":
                     row, options = message[1], message[2]

@@ -702,6 +702,44 @@ class TestGui(unittest.TestCase):
         with self.assertRaises(eng.EngineError):
             row.build_step()
 
+    def test_record_has_start_and_stop_buttons(self):
+        """Запись нельзя поставить в очередь — у неё свои кнопки."""
+        row = self.ui.rows[0]
+        row.var.set("Запись звука")
+        self.assertEqual(str(row.record_btn["text"]), "● Начать запись")
+        self.assertEqual(str(row.record_stop_btn["text"]), "■ Стоп")
+        self.assertEqual(str(row.record_btn["state"]), "normal")
+        self.assertEqual(str(row.record_stop_btn["state"]), "disabled")
+
+    def test_record_buttons_toggle_during_recording(self):
+        row = self.ui.rows[0]
+        row.var.set("Запись звука")
+        row.set_recording(True, "● идёт запись…")
+        self.assertEqual(str(row.record_btn["state"]), "disabled")
+        self.assertEqual(str(row.record_stop_btn["state"]), "normal")
+        self.assertIn("запись", str(row.record_status["text"]))
+        row.set_recording(False, "")
+        self.assertEqual(str(row.record_btn["state"]), "normal")
+        self.assertEqual(str(row.record_stop_btn["state"]), "disabled")
+        self.assertEqual(str(row.record_status["text"]), "")
+
+    def test_record_target_uses_mp3(self):
+        """Цель с видео-расширением превращается в mp3, а не отвергается."""
+        row = self.ui.rows[0]
+        self.ui.target_var.set(os.path.join(self.tmp, "result.mp4"))
+        self.assertTrue(self.ui._record_target(row).endswith(".mp3"))
+
+    def test_record_target_keeps_audio_extension(self):
+        row = self.ui.rows[0]
+        target = os.path.join(self.tmp, "voice.wav")
+        self.ui.target_var.set(target)
+        self.assertEqual(self.ui._record_target(row), target)
+
+    def test_stop_without_recording_is_safe(self):
+        """«Стоп» без активной записи ничего не ломает."""
+        self.ui.stop_recording()
+        self.assertIsNone(self.ui.record_row)
+
     def test_selected_option_removed_falls_back_to_default(self):
         """Выбранное значение исчезло из списка — сброс, а не «висящее»."""
         row = self.ui.rows[0]
