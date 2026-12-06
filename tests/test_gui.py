@@ -35,10 +35,11 @@ class TestGui(unittest.TestCase):
         self.tmp = tempfile.mkdtemp(prefix="ffmw_gui_")
         self.source = os.path.join(self.tmp, "clip.mp4")
         subprocess.run(
-            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            ["ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "error", "-y",
              "-f", "lavfi", "-i", "testsrc=size=160x120:rate=10:duration=4",
              "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
-             "-shortest", self.source], check=True, capture_output=True)
+             "-shortest", self.source],
+            check=True, capture_output=True, stdin=subprocess.DEVNULL)
         self.root = tk.Tk()  # type: ignore[name-defined]
         self.ui = app_mod.App(self.root)
         self.ui.pack(fill="both", expand=True)
@@ -122,9 +123,9 @@ class TestGui(unittest.TestCase):
         self.ui.source_var.set(self.source)
         self.ui._inspect_source(self.source)
         audio_only = os.path.join(self.tmp, "only.mp3")
-        subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+        subprocess.run(["ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "error", "-y",
                         "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
-                        audio_only], check=True, capture_output=True)
+                        audio_only], check=True, capture_output=True, stdin=subprocess.DEVNULL)
         self.ui._inspect_source(audio_only)
         self.ui._add_row()
         combo = self.ui.rows[1].combo_video_quality["Обрезка"]
@@ -525,6 +526,10 @@ class TestGui(unittest.TestCase):
         """Все инструменты берут список из своего профиля, профиль — из движка."""
         row = self.ui.rows[0]
         for tool in app_mod.TOOLS:
+            if tool not in row.combo_video_quality:
+                # У «Записи звука» нет выбора качества: параметры кодирования
+                # задаёт сам инструмент.
+                continue
             combo = row.combo_video_quality[tool]
             profile = row.video_profile[tool]
             self.assertEqual(list(combo["values"]), list(profile.choices()),
@@ -534,6 +539,8 @@ class TestGui(unittest.TestCase):
         """«Громкость» — единственный инструмент со своим профилем видео."""
         row = self.ui.rows[0]
         for tool in app_mod.TOOLS:
+            if tool not in row.video_profile:
+                continue
             profile = row.video_profile[tool]
             expected = (eng.VolumeVideoQuality if tool == "Громкость"
                         else eng.VideoQuality)
@@ -544,6 +551,8 @@ class TestGui(unittest.TestCase):
         row = self.ui.rows[0]
         expected = list(eng.AudioQuality.choices())
         for tool in app_mod.TOOLS:
+            if tool not in row.combo_audio_quality:
+                continue
             combo = row.combo_audio_quality[tool]
             self.assertEqual(list(combo["values"]), expected,
                              f"{tool}: {list(combo['values'])}")
@@ -566,18 +575,18 @@ class TestGui(unittest.TestCase):
     # ------------------------------------------- доступность по дорожкам
     def _make_audio_source(self) -> str:
         path = os.path.join(self.tmp, "only_audio.mp3")
-        subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+        subprocess.run(["ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "error", "-y",
                         "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
-                        path], check=True, capture_output=True)
+                        path], check=True, capture_output=True, stdin=subprocess.DEVNULL)
         return path
 
     def _make_video_only_source(self) -> str:
         path = os.path.join(self.tmp, "only_video.mp4")
-        subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+        subprocess.run(["ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "error", "-y",
                         "-f", "lavfi", "-i",
                         "testsrc=size=160x120:rate=10:duration=1",
                         "-c:v", "libx264", "-pix_fmt", "yuv420p", path],
-                       check=True, capture_output=True)
+                       check=True, capture_output=True, stdin=subprocess.DEVNULL)
         return path
 
     def test_video_source_offers_no_video(self):
@@ -626,6 +635,72 @@ class TestGui(unittest.TestCase):
         self.assertEqual(str(row.volume_entry["state"]), "normal")
         for button in row.volume_presets:
             self.assertEqual(str(button["state"]), "normal")
+
+    # ------------------------------------------------- запись звука
+    def test_record_tool_is_in_choices(self):
+        self.assertIn("Запись звука", app_mod.TOOL_CHOICES)
+
+    def test_record_builds_step_with_defaults(self):
+        """По умолчанию — автостоп по тишине, порог -50 dB, выдержка 2 с."""
+        row = self.ui.rows[0]
+        row.var.set("Запись звука")
+        step = row.build_step()
+        self.assertIsInstance(step, eng.RecordStep)
+        self.assertEqual(step.mode, eng.RECORD_MODE_SILENCE)
+        self.assertEqual(step.silence_db, -50.0)
+        self.assertEqual(step.silence_seconds, 2.0)
+
+    def test_record_manual_mode_builds_manual_step(self):
+        row = self.ui.rows[0]
+        row.var.set("Запись звука")
+        row.record_silence.set(False)
+        step = row.build_step()
+        self.assertEqual(step.mode, eng.RECORD_MODE_MANUAL)
+
+    def test_record_silence_fields_disabled_in_manual_mode(self):
+        """Порог и выдержка нужны только для автостопа."""
+        row = self.ui.rows[0]
+        row.var.set("Запись звука")
+        row.record_silence.set(False)
+        row._sync_record_mode()
+        self.assertEqual(str(row.record_db_entry["state"]), "disabled")
+        self.assertEqual(str(row.record_hold_entry["state"]), "disabled")
+        row.record_silence.set(True)
+        row._sync_record_mode()
+        self.assertEqual(str(row.record_db_entry["state"]), "normal")
+        self.assertEqual(str(row.record_hold_entry["state"]), "normal")
+
+    def test_record_step_has_no_quality_lists(self):
+        """У записи нет выбора качества — его задаёт сам инструмент."""
+        row = self.ui.rows[0]
+        self.assertNotIn("Запись звука", row.video_quality)
+        self.assertNotIn("Запись звука", row.audio_quality)
+
+    def test_record_source_list_filled_from_system(self):
+        row = self.ui.rows[0]
+        values = list(row.record_source_combo["values"])
+        self.assertEqual(values, eng.list_monitor_sources())
+
+    def test_record_unavailable_disables_source_combo(self):
+        """Без звуковой системы источник выбрать нельзя."""
+        row = self.ui.rows[0]
+        original = eng.list_monitor_sources
+        eng.list_monitor_sources = lambda: []
+        try:
+            row._refresh_record_sources()
+            self.assertFalse(row.record_available)
+            self.assertEqual(str(row.record_source_combo["state"]),
+                             "disabled")
+        finally:
+            eng.list_monitor_sources = original
+            row._refresh_record_sources()
+
+    def test_record_rejects_bad_threshold(self):
+        row = self.ui.rows[0]
+        row.var.set("Запись звука")
+        row.record_db.set("громко")
+        with self.assertRaises(eng.EngineError):
+            row.build_step()
 
     def test_selected_option_removed_falls_back_to_default(self):
         """Выбранное значение исчезло из списка — сброс, а не «висящее»."""

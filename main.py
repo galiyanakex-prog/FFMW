@@ -27,7 +27,8 @@ FILE_TYPES = [
     ("Все файлы", ["*"]),
 ]
 
-TOOLS = ["Обрезка", "Конвертация", "Склеивание", "Громкость", "Скорость"]
+TOOLS = ["Обрезка", "Конвертация", "Склеивание", "Громкость", "Скорость",
+         "Запись звука"]
 EMPTY_TOOL = "— не выбран —"
 TOOL_CHOICES = [EMPTY_TOOL, *TOOLS]
 
@@ -101,6 +102,7 @@ class RowPanel(ttk.Frame):
         self._build_concat()
         self._build_volume()
         self._build_speed()
+        self._build_record()
 
         # Реакция и на выбор из меню, и на программное изменение значения.
         self.var.trace_add("write", lambda *_: self._changed())
@@ -199,11 +201,14 @@ class RowPanel(ttk.Frame):
         """
         video_ok, audio_ok = self._has_video, self._has_audio
         if tool == "Конвертация":
-            # В режим «только звук» и в любой аудиоформат видео не пишется.
             if self._is_audio_only_convert() or self.fmt.get() in eng.AUDIO_FORMATS:
                 video_ok = False
             else:
                 video_ok = self._has_video
+        # У записи звука нет ни исходного файла, ни выбора качества:
+        # параметры кодирования задаёт сам инструмент.
+        if tool not in self.video_quality:
+            return
         for stream, allowed in (("video", video_ok), ("audio", audio_ok)):
             self._apply_choices(tool, stream)
             combo = (self.combo_video_quality if stream == "video"
@@ -386,6 +391,76 @@ class RowPanel(ttk.Frame):
         self._add_quality_controls(frame, "Скорость", row=1, column=0)
         self.frames["Скорость"] = frame
 
+    def _build_record(self) -> None:
+        frame = ttk.Frame(self)
+
+        self.record_silence = tk.BooleanVar(value=True)
+        ttk.Radiobutton(frame, text="Обрезка тишины (автостоп)",
+                        variable=self.record_silence, value=True,
+                        command=self._sync_record_mode).grid(
+            row=0, column=0, columnspan=3, sticky="w")
+        ttk.Radiobutton(frame, text="Ручной режим (до кнопки «Стоп»)",
+                        variable=self.record_silence, value=False,
+                        command=self._sync_record_mode).grid(
+            row=1, column=0, columnspan=3, sticky="w")
+
+        ttk.Label(frame, text="Порог тишины, dB:").grid(
+            row=2, column=0, sticky="w", pady=(6, 0))
+        self.record_db = tk.StringVar(value="-50")
+        self.record_db_entry = ttk.Entry(frame, textvariable=self.record_db,
+                                        width=8)
+        self.record_db_entry.grid(row=2, column=1, padx=6, pady=(6, 0))
+
+        ttk.Label(frame, text="Тишина до стопа, с:").grid(
+            row=3, column=0, sticky="w")
+        self.record_hold = tk.StringVar(value="2")
+        self.record_hold_entry = ttk.Entry(frame, textvariable=self.record_hold,
+                                           width=8)
+        self.record_hold_entry.grid(row=3, column=1, padx=6)
+
+        ttk.Label(frame, text="Источник:").grid(row=4, column=0, sticky="w")
+        self.record_source = tk.StringVar(value="")
+        self.record_source_combo = ttk.Combobox(
+            frame, textvariable=self.record_source, width=44, state="readonly")
+        self.record_source_combo.grid(row=4, column=1, columnspan=2, padx=6,
+                                      sticky="w")
+
+        ttk.Label(frame, text="Предел записи (пусто — без предела):").grid(
+            row=5, column=0, sticky="w", pady=(6, 0))
+        self.record_limit = tk.StringVar(value="")
+        ttk.Entry(frame, textvariable=self.record_limit, width=8).grid(
+            row=5, column=1, padx=6, pady=(6, 0), sticky="w")
+
+        ttk.Label(frame,
+                  text="Пишется весь системный звук — то, что играет в "
+                       "браузере или плеере. Запись идёт в реальном времени.",
+                  style="Hint.TLabel").grid(row=6, column=0, columnspan=4,
+                                            sticky="w", pady=(6, 0))
+        self._refresh_record_sources()
+        self._sync_record_mode()
+        self.frames["Запись звука"] = frame
+
+    def _refresh_record_sources(self) -> None:
+        """Заполняет список источников и гасит его, если записи нет."""
+        try:
+            sources = eng.list_monitor_sources()
+            default = eng.default_monitor_source()
+        except eng.EngineError:
+            sources, default = [], ""
+        self.record_source_combo.config(values=sources)
+        if sources:
+            current = self.record_source.get().strip()
+            self.record_source.set(current if current in sources else default)
+        self.record_available = bool(sources)
+        self.record_source_combo.config(
+            state="readonly" if self.record_available else "disabled")
+
+    def _sync_record_mode(self) -> None:
+        """Порог и выдержка тишины нужны только в режиме автостопа."""
+        state = "normal" if self.record_silence.get() else "disabled"
+        self.record_db_entry.config(state=state)
+        self.record_hold_entry.config(state=state)
+
     # ---------------------------------------------------------------- шаги
     def build_step(self) -> object:
         tool = self.var.get()
@@ -424,6 +499,15 @@ class RowPanel(ttk.Frame):
                 factor=eng.parse_factor(self.speed.get()),
                 video_quality=self.video_quality["Скорость"].get(),
                 audio_quality=self.audio_quality["Скорость"].get(),
+            )
+        if tool == "Запись звука":
+            return eng.RecordStep(
+                mode=(eng.RECORD_MODE_SILENCE if self.record_silence.get()
+                      else eng.RECORD_MODE_MANUAL),
+                silence_db=eng.parse_silence_db(self.record_db.get()),
+                silence_seconds=eng.parse_factor(self.record_hold.get()),
+                max_seconds=eng.parse_seconds_or_zero(self.record_limit.get()),
+                source=self.record_source.get().strip(),
             )
         return None
 

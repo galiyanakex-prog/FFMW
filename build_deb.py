@@ -25,18 +25,20 @@ from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 PKG = "ffmw"
-VERSION = "1.5.0-1"
+VERSION = "1.5.1-1"
 MAINTAINER = "galiyanakex-prog <galiyanakex@gmail.com>"
 HOMEPAGE = "https://github.com/galiyanakex-prog/ffmw"
 SUMMARY = "GUI media converter powered by FFmpeg"
 DESCRIPTION = (
     " Tkinter wrapper around ffmpeg: pick a file or download several ones from\n"
     " links (YouTube, VK Video and ~1800 other sites via yt-dlp), chain up to\n"
-    " ten tools (trim, convert, concatenate, volume, speed) in any order, set\n"
-    " video and audio quality per step, watch the command log, cancel\n"
-    " anytime. Quality lists are identical across tools and include\n"
+    " ten tools (trim, convert, concatenate, volume, speed, record sound) in\n"
+    " any order, set video and audio quality per step, watch the command log,\n"
+    " cancel anytime. Quality lists are identical across tools and include\n"
     " \"Без видео\" (audio on a black frame), \"Без звука\" (video only) and\n"
-    " \"Без изменений\" (keep source quality). Downloads run in parallel, each\n"
+    " \"Без изменений\" (keep source quality). The record tool captures the\n"
+    " system sound (browser, player) to mp3 192k, either stopping on silence\n"
+    " by itself or until the Stop button. Downloads run in parallel, each\n"
     " with its own button. Panels scroll when they do not fit, and the log\n"
     " height is adjustable by dragging the splitter. Intermediate files live\n"
     " in a temp dir and are removed after the run."
@@ -139,6 +141,21 @@ def write_docs(build_dir: Path) -> None:
     entry = (
         f"{PKG} ({VERSION}) stable; urgency=medium\n"
         "\n"
+        "  * New tool \"Запись звука\": captures the system sound (whatever\n"
+        "    plays in the browser or a player) to mp3 192k, 48 kHz stereo.\n"
+        "  * Two modes: stop on silence by default (the recording ends by\n"
+        "    itself after a configurable quiet period and the leading silence\n"
+        "    is dropped), or manual mode that records until Stop.\n"
+        "  * Silence detection is done by polling the level, not by the\n"
+        "    silenceremove filter: a live pulse source never ends, so ffmpeg\n"
+        "    finished the stream but kept reading the device and never exited.\n"
+        "  * Stop sends SIGINT instead of SIGKILL: a killed mp3 has no trailer\n"
+        "    and cannot be opened.\n"
+        "  * A recording that contains no sound is reported as an error\n"
+        "    instead of being saved as a silent file.\n"
+        "  * The recorded file goes through the usual pipeline, so it can be\n"
+        "    trimmed, converted or joined and saved to any folder.\n"
+        "  * pactl is checked only when recording is actually used.\n"
         "  * Quality lists are now uniform across all five tools: one source\n"
         "    in the engine (VideoQuality and AudioQuality classes) instead of\n"
         "    per-tool variants.\n"
@@ -197,7 +214,10 @@ def write_control(build_dir: Path) -> None:
         # yt-dlp нужен только для скачивания по ссылке. Recommends, а не
         # Depends: apt поставит его по умолчанию, но пакет установится и
         # без него — тогда просто недоступна одна из функций.
-        "Recommends: yt-dlp, xdg-utils",
+        # pulseaudio-utils даёт pactl для записи звука; подходит и
+        # pipewire-pulse. Тоже Recommends: без него не работает один
+        # инструмент, а не вся программа.
+        "Recommends: yt-dlp, xdg-utils, pulseaudio-utils | pipewire-pulse",
         f"Maintainer: {MAINTAINER}",
         f"Homepage: {HOMEPAGE}",
         f"Installed-Size: {size_kib}",

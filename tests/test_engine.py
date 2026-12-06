@@ -83,7 +83,9 @@ def write_fake_ytdlp(directory: str) -> str:
 def make_media(path: str, duration: float = 2.0, video: bool = True,
                audio: bool = True) -> None:
     """Генерирует тестовый файл: цвет + тон."""
-    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"]
+    # Без `-nostdin` ffmpeg на lavfi читает консоль и не завершается —
+    # ровно тот дефект, что исправлен в движке.
+    cmd = ["ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "error", "-y"]
     if video:
         cmd += ["-f", "lavfi", "-i",
                 f"testsrc=size=160x120:rate=10:duration={duration}"]
@@ -91,7 +93,8 @@ def make_media(path: str, duration: float = 2.0, video: bool = True,
         cmd += ["-f", "lavfi", "-i",
                 f"sine=frequency=440:duration={duration}"]
     cmd += ["-shortest", path]
-    subprocess.run(cmd, check=True, capture_output=True)
+    subprocess.run(cmd, check=True, capture_output=True,
+                   stdin=subprocess.DEVNULL)
 
 
 class TestDownloadArgs(unittest.TestCase):
@@ -664,12 +667,12 @@ class TestIntegration(unittest.TestCase):
                 src = os.path.join(self.tmp, name.replace("trim_", "src_"))
                 if name.endswith(".webm"):
                     subprocess.run(
-                        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                        ["ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "error", "-y",
                          "-f", "lavfi", "-i",
                          "testsrc=size=160x120:rate=10:duration=2",
                          "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
                          "-shortest", "-c:v", "libvpx-vp9", "-c:a", "libopus",
-                         src], check=True, capture_output=True)
+                         src], check=True, capture_output=True, stdin=subprocess.DEVNULL)
                 else:
                     make_media(src, 2.0, video=False)
                 target = os.path.join(self.tmp, name)
@@ -680,9 +683,9 @@ class TestIntegration(unittest.TestCase):
         # регресс 2: склейка аудиофайлов (mp3 + m4a) не должна падать
         other = os.path.join(self.tmp, "other.m4a")
         subprocess.run(
-            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            ["ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "error", "-y",
              "-f", "lavfi", "-i", "sine=frequency=880:duration=1",
-             "-c:a", "aac", other], check=True, capture_output=True)
+             "-c:a", "aac", other], check=True, capture_output=True, stdin=subprocess.DEVNULL)
         target = self.out + "_audio.mp3"
         eng.run_concat_with_fallback(self.au, target,
                                      eng.ConcatStep(files=[other]),
@@ -713,12 +716,12 @@ class TestSpecialModesReal(unittest.TestCase):
         cls.tmp = tempfile.mkdtemp(prefix="ffmw_modes_")
         cls.src = os.path.join(cls.tmp, "src.mp4")
         subprocess.run(
-            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            ["ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "error", "-y",
              "-f", "lavfi", "-i", "testsrc=size=160x120:rate=10:duration=4",
              "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
              "-shortest", "-c:v", "libx264", "-pix_fmt", "yuv420p",
              "-c:a", "aac", "-b:a", "128k", cls.src],
-            check=True, capture_output=True)
+            check=True, capture_output=True, stdin=subprocess.DEVNULL)
 
     @classmethod
     def tearDownClass(cls):
@@ -1371,6 +1374,266 @@ class TestVkUrlNormalization(unittest.TestCase):
                      "outside"):
             message = eng._download_error_message(1, text)
             self.assertIn("скрыл", message, text)
+
+
+class TestRecordStep(unittest.TestCase):
+    """Инструмент «Запись звука»: аргументы, режимы, отказы."""
+
+    def setUp(self):
+        self.step = eng.RecordStep()
+
+    def test_defaults_are_silence_mode(self):
+        self.assertEqual(self.step.mode, eng.RECORD_MODE_SILENCE)
+        self.assertEqual(self.step.silence_db, -50.0)
+        self.assertEqual(self.step.silence_seconds, 2.0)
+        self.assertEqual(self.step.label, "Запись звука")
+
+    def test_unknown_mode_rejected(self):
+        with self.assertRaises(eng.EngineError):
+            eng.RecordStep(mode="что-то")
+
+    def test_zero_silence_window_rejected(self):
+        with self.assertRaises(eng.EngineError):
+            eng.RecordStep(silence_seconds=0)
+
+    def test_args_record_from_pulse_monitor(self):
+        args = eng.build_record_args("/tmp/a.mp3", self.step,
+                                     source_name="sink.monitor")
+        self.assertEqual(args[args.index("-f") + 1], "pulse")
+        self.assertIn("sink.monitor", args)
+        self.assertIn("libmp3lame", args)
+        self.assertIn(eng.RECORD_BITRATE, args)
+
+    def test_args_use_mp3_at_192k(self):
+        args = eng.build_record_args("/tmp/a.mp3", self.step,
+                                     source_name="s")
+        self.assertEqual(args[args.index("-b:a") + 1], "192k")
+        self.assertEqual(args[-1], "/tmp/a.mp3")
+
+    def test_args_have_no_silence_filter(self):
+        """Автостоп делает код, а не фильтр: живой источник не кончается.
+
+        `silenceremove` завершает поток, но ffmpeg продолжает читать
+        устройство и не выходит — проверено на реальной записи.
+        """
+        args = eng.build_record_args("/tmp/a.mp3", self.step, source_name="s")
+        self.assertNotIn("-af", args)
+        self.assertFalse(any("silenceremove" in a for a in args))
+
+    def test_manual_mode_args_identical(self):
+        manual = eng.RecordStep(mode=eng.RECORD_MODE_MANUAL)
+        self.assertEqual(
+            eng.build_record_args("/tmp/a.mp3", self.step, source_name="s"),
+            eng.build_record_args("/tmp/a.mp3", manual, source_name="s"))
+
+    def test_max_seconds_adds_limit(self):
+        step = eng.RecordStep(max_seconds=90)
+        args = eng.build_record_args("/tmp/a.mp3", step, source_name="s")
+        self.assertEqual(args[args.index("-t") + 1], "90.000")
+
+    def test_no_limit_means_no_t(self):
+        args = eng.build_record_args("/tmp/a.mp3", self.step, source_name="s")
+        self.assertNotIn("-t", args)
+
+    def test_video_container_rejected(self):
+        """Запись звука не пишется в видеоформат — отказ до запуска ffmpeg."""
+        with self.assertRaises(eng.EngineError) as ctx:
+            eng.build_record_args("/tmp/a.mp4", self.step, source_name="s")
+        self.assertIn("аудиоформат", str(ctx.exception))
+
+    def test_no_video_flag_always_present(self):
+        args = eng.build_record_args("/tmp/a.mp3", self.step, source_name="s")
+        self.assertIn("-vn", args)
+
+    def test_check_binaries_requires_pactl_only_for_record(self):
+        """Без записи отсутствие pactl не мешает работать."""
+        eng.check_binaries(needs_record=False)
+        original = eng.PACTL
+        eng.PACTL = "pactl-которого-нет"
+        try:
+            eng.check_binaries(needs_record=False)
+            with self.assertRaises(eng.EngineError) as ctx:
+                eng.check_binaries(needs_record=True)
+            self.assertIn("pactl", str(ctx.exception))
+        finally:
+            eng.PACTL = original
+
+
+class TestRecordSources(unittest.TestCase):
+    """Определение monitor-источника по данным звукового сервера."""
+
+    def _fake_run(self, stdout: str, returncode: int = 0):
+        def runner(cmd, **kwargs):
+            return subprocess.CompletedProcess(cmd, returncode, stdout, "")
+        return runner
+
+    def test_default_source_appends_monitor(self):
+        original = eng.subprocess.run
+        eng.subprocess.run = self._fake_run("alsa_output.pci.analog-stereo\n")
+        try:
+            self.assertEqual(
+                eng.default_monitor_source(),
+                "alsa_output.pci.analog-stereo.monitor")
+        finally:
+            eng.subprocess.run = original
+
+    def test_lists_only_monitors(self):
+        output = ("53\talsa_output.pci.monitor\tPipeWire\ts32le\n"
+                  "54\talsa_input.pci\tPipeWire\ts32le\n")
+        original = eng.subprocess.run
+        eng.subprocess.run = self._fake_run(output)
+        try:
+            self.assertEqual(eng.list_monitor_sources(),
+                             ["alsa_output.pci.monitor"])
+        finally:
+            eng.subprocess.run = original
+
+    def test_failure_gives_readable_error(self):
+        original = eng.subprocess.run
+        eng.subprocess.run = self._fake_run("", returncode=1)
+        try:
+            with self.assertRaises(eng.EngineError) as ctx:
+                eng.default_monitor_source()
+            self.assertIn("звук", str(ctx.exception).lower())
+        finally:
+            eng.subprocess.run = original
+
+
+class TestRecordParsers(unittest.TestCase):
+    def test_silence_db_accepts_forms(self):
+        for text in ("-50", "-50 dB", "-50db", " -50 dB "):
+            self.assertEqual(eng.parse_silence_db(text), -50.0, text)
+
+    def test_silence_db_defaults_when_empty(self):
+        self.assertEqual(eng.parse_silence_db(""), -50.0)
+
+    def test_silence_db_rejects_positive(self):
+        with self.assertRaises(eng.EngineError):
+            eng.parse_silence_db("50")
+
+    def test_silence_db_rejects_garbage(self):
+        with self.assertRaises(eng.EngineError):
+            eng.parse_silence_db("тихо")
+
+    def test_seconds_or_zero(self):
+        self.assertEqual(eng.parse_seconds_or_zero(""), 0.0)
+        self.assertEqual(eng.parse_seconds_or_zero("0"), 0.0)
+        self.assertEqual(eng.parse_seconds_or_zero("90"), 90.0)
+        self.assertEqual(eng.parse_seconds_or_zero("1:30"), 90.0)
+
+
+class TestRecordInPipeline(unittest.TestCase):
+    """Запись — первый шаг цепочки: входного файла ещё нет.
+
+    Запись подменяется заглушкой: настоящая ждёт звук в реальном времени и
+    повесила бы тесты.
+    """
+
+    def setUp(self):
+        self.calls = []
+        self.original = eng.record_audio
+        self.tmpdir = tempfile.mkdtemp()
+        # Настоящий mp3: дальше по цепочке его читает ffprobe.
+        self.sample = os.path.join(self.tmpdir, "sample.mp3")
+        eng.run_ffmpeg(["-y", "-f", "lavfi", "-i",
+                        "sine=frequency=440:duration=0.5",
+                        "-c:a", "libmp3lame", self.sample], lambda _m: None)
+
+        def fake_record(target, step, log, should_cancel=None, source_name=""):
+            self.calls.append(target)
+            shutil.copyfile(self.sample, target)
+            return target
+
+        eng.record_audio = fake_record
+
+    def tearDown(self):
+        eng.record_audio = self.original
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_pipeline_allows_missing_source_for_record(self):
+        """Отсутствие исходного файла не мешает: запись его создаст."""
+        workdir = tempfile.mkdtemp()
+        target = os.path.join(workdir, "rec.mp3")
+        try:
+            eng.Pipeline(lambda _m: None).run(
+                "/не/существует", [eng.RecordStep()], target)
+            self.assertEqual(len(self.calls), 1)
+            self.assertTrue(os.path.isfile(target))
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+
+    def test_pipeline_still_requires_file_for_other_steps(self):
+        step = eng.TrimStep(start=0, end=1)
+        with self.assertRaises(eng.EngineError) as ctx:
+            eng.Pipeline(lambda _m: None).run(
+                "/не/существует", [step], "/tmp/out.mp3")
+        self.assertIn("не найден", str(ctx.exception).lower())
+
+    def test_record_can_be_followed_by_other_step(self):
+        """Записанный файл становится входом для остальных шагов."""
+        workdir = tempfile.mkdtemp()
+        target = os.path.join(workdir, "out.mp3")
+        try:
+            eng.Pipeline(lambda _m: None).run(
+                "/не/существует",
+                [eng.RecordStep(mode=eng.RECORD_MODE_MANUAL),
+                 eng.ConvertStep(fmt="mp3",
+                                 audio_quality=eng.COPY_QUALITY)],
+                target)
+            # Запись вызвана, дальше цепочка пошла по записанному файлу.
+            self.assertEqual(len(self.calls), 1)
+            self.assertTrue(os.path.isfile(target))
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+
+
+class TestSilenceWatchdog(unittest.TestCase):
+    """Автостоп по тишине: логика остановки без реального звука."""
+
+    def test_measure_max_volume_on_silence(self):
+        handle, path = tempfile.mkstemp(suffix=".mp3")
+        os.close(handle)
+        try:
+            eng.run_ffmpeg(["-y", "-f", "lavfi", "-i",
+                            "anullsrc=r=48000:cl=stereo", "-t", "1",
+                            "-c:a", "libmp3lame", path], lambda _m: None)
+            self.assertLess(eng.measure_max_volume(path), -80.0)
+        finally:
+            os.unlink(path)
+
+    def test_measure_max_volume_on_tone(self):
+        handle, path = tempfile.mkstemp(suffix=".mp3")
+        os.close(handle)
+        try:
+            eng.run_ffmpeg(["-y", "-f", "lavfi", "-i",
+                            "sine=frequency=440:duration=1",
+                            "-c:a", "libmp3lame", path], lambda _m: None)
+            self.assertGreater(eng.measure_max_volume(path), -40.0)
+        finally:
+            os.unlink(path)
+
+    def test_stop_sends_sigint_not_kill(self):
+        """SIGKILL обрывает mp3 — файл не открывается, поэтому нужен SIGINT."""
+        proc = subprocess.Popen(
+            [sys.executable, "-c",
+             "import signal,sys,time\n"
+             "signal.signal(signal.SIGINT, lambda *a: sys.exit(0))\n"
+             "print('ready', flush=True)\n"
+             "time.sleep(30)"],
+            stdout=subprocess.PIPE, text=True)
+        try:
+            # Ждём, пока обработчик установится, иначе сигнал убьёт процесс
+            # до его регистрации.
+            self.assertEqual(proc.stdout.readline().strip(), "ready")
+            eng._stop_ffmpeg(proc, grace=5)
+            self.assertIsNotNone(proc.poll())
+            # -9 означал бы, что сработал kill, а не мягкая остановка.
+            self.assertNotEqual(proc.returncode, -9)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            if proc.stdout is not None:
+                proc.stdout.close()
 
 
 class TestProcessStdin(unittest.TestCase):

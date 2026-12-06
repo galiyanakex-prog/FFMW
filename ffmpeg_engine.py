@@ -10,12 +10,14 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
+import time
 import urllib.request
 import urllib.error
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Callable, Iterable, List, Optional, Sequence
 from urllib.parse import urlparse
 
@@ -24,6 +26,7 @@ CancelCheck = Callable[[], bool]
 
 FFMPEG = "ffmpeg"
 FFPROBE = "ffprobe"
+PACTL = "pactl"
 
 VIDEO_FORMATS: dict[str, str] = {
     "mp4": "libx264",
@@ -269,6 +272,48 @@ class DownloadStep:
             if value and value not in VIDEO_FORMATS:
                 raise EngineError(
                     f"Неизвестный видеоконтейнер ({name}): {value!r}")
+
+
+# Режимы записи звука.
+RECORD_MODE_SILENCE = "silence"
+RECORD_MODE_MANUAL = "manual"
+RECORD_MODES = (RECORD_MODE_SILENCE, RECORD_MODE_MANUAL)
+
+# Битрейт записи: звук уже сжатый (браузер, стрим), поэтому запас нужен,
+# чтобы повторное кодирование не съело качество.
+RECORD_BITRATE = "192k"
+RECORD_SAMPLE_RATE = 48000
+# Ниже этого уровня запись считается тишиной: цифровая тишина даёт около
+# -91 dB, реальный звук — от -40 dB и выше.
+SILENCE_FLOOR_DB = -80.0
+
+
+@dataclass
+class RecordStep:
+    """Запись системного звука (monitor-источник звукового сервера).
+
+    Пишется всё, что идёт в звуковую карту: браузер, плеер, любой другой
+    источник. Запись идёт в реальном времени, поэтому шаг нельзя поставить в
+    очередь — он выполняется отдельно от цепочки.
+    """
+    # "silence" — остановиться самому, когда наступит тишина;
+    # "manual" — писать до явного «Стоп».
+    mode: str = "silence"
+    # Порог тишины и сколько её ждать до автостопа.
+    silence_db: float = -50.0
+    silence_seconds: float = 2.0
+    # Страховка: не писать дольше N секунд (0 — без предела).
+    max_seconds: float = 0.0
+    # Имя источника; пусто — monitor текущего выхода по умолчанию.
+    source: str = ""
+
+    label = "Запись звука"
+
+    def __post_init__(self) -> None:
+        if self.mode not in RECORD_MODES:
+            raise EngineError(f"Неизвестный режим записи: {self.mode!r}")
+        if self.silence_seconds <= 0:
+            raise EngineError("Тишина до остановки должна быть больше нуля")
 
 
 # --------------------------------------------------------------------------- #
@@ -942,10 +987,122 @@ def check_black_video(streams: Streams, target_ext: str) -> None:
 # --------------------------------------------------------------------------- #
 
 
-def check_binaries() -> None:
+def check_binaries(needs_record: bool = False) -> None:
     for tool in (FFMPEG, FFPROBE):
         if shutil.which(tool) is None:
             raise EngineError(f"Не найдена утилита {tool!r} в PATH. Установите FFmpeg.")
+    if needs_record and shutil.which(PACTL) is None:
+        raise EngineError(
+            "Для записи звука нужна утилита 'pactl'. Установите пакет "
+            "pulseaudio-utils (или pipewire-pulse).")
+
+
+# --------------------------------------------------------------------------- #
+# Запись системного звука
+# --------------------------------------------------------------------------- #
+
+
+def list_monitor_sources() -> List[str]:
+    """Monitor-источники звукового сервера — то, что можно записать.
+
+    Monitor повторяет всё, что уходит в звуковую карту: браузер, плеер,
+    уведомления. Другие источники (микрофон) намеренно не предлагаем: задача —
+    записать звук, который играет, а не голос с микрофона.
+    """
+    if shutil.which(PACTL) is None:
+        return []
+    try:
+        result = subprocess.run([PACTL, "list", "short", "sources"],
+                                stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if result.returncode != 0:
+        return []
+    names = []
+    for line in result.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 2 and parts[1].endswith(".monitor"):
+            names.append(parts[1])
+    return names
+
+
+def default_monitor_source() -> str:
+    """Monitor текущего устройства вывода: `pactl get-default-sink` + .monitor."""
+    if shutil.which(PACTL) is None:
+        raise EngineError(
+            "Запись звука недоступна: не найдена утилита 'pactl'. "
+            "Установите pulseaudio-utils (или pipewire-pulse).")
+    try:
+        result = subprocess.run([PACTL, "get-default-sink"],
+                                stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise EngineError(f"Не удалось спросить звуковой сервер: {exc}") from exc
+    sink = (result.stdout or "").strip()
+    if result.returncode != 0 or not sink:
+        # Сервер может быть не запущен — тогда monitor-источника нет вовсе.
+        sources = list_monitor_sources()
+        if sources:
+            return sources[0]
+        raise EngineError(
+            "Не удалось определить устройство вывода звука. Проверьте, что "
+            "звуковой сервер (PipeWire или PulseAudio) запущен.")
+    return f"{sink}.monitor"
+
+
+def build_record_args(target: str, step: RecordStep,
+                      source_name: str = "") -> List[str]:
+    """Аргументы записи системного звука в файл.
+
+    Длительность заранее неизвестна — её определяет либо тишина (её ловит
+    `record_audio`, а не фильтр: живой источник не заканчивается, и ffmpeg
+    сам не выйдет), либо кнопка «Стоп». `max_seconds` ограничивает запись
+    сверху, чтобы забытая запись не заполнила диск.
+    """
+    ext = container_ext(target)
+    if ext and ext not in AUDIO_FORMATS:
+        raise EngineError(
+            f"Запись звука пишется в аудиоформат, а выбрано расширение "
+            f".{ext}. Укажите .mp3, .wav, .flac или .ogg")
+    source = source_name or step.source or default_monitor_source()
+    args = ["-y", "-f", "pulse", "-i", source]
+    if step.max_seconds > 0:
+        args += ["-t", f"{step.max_seconds:.3f}"]
+    args += ["-vn", "-ar", str(RECORD_SAMPLE_RATE)]
+    args += audio_encode_args(ext or "mp3", bitrate=RECORD_BITRATE)
+    args.append(target)
+    return args
+
+
+def parse_silence_db(value: str) -> float:
+    """Порог тишины: принимает '-50', '-50 dB', '-50dB'."""
+    text = (value or "").strip().lower().replace(" ", "")
+    if not text:
+        return -50.0
+    if text.endswith("db"):
+        text = text[:-2]
+    try:
+        level = float(text.replace(",", "."))
+    except ValueError as exc:
+        raise EngineError(
+            "Порог тишины указывается числом в dB, например -50") from exc
+    if level > 0:
+        raise EngineError("Порог тишины должен быть отрицательным (например -50)")
+    if level < -100:
+        raise EngineError("Порог тишины не может быть ниже -100 dB")
+    return level
+
+
+def parse_seconds_or_zero(value: str) -> float:
+    """Длительность в секундах; пусто или 0 — без ограничения."""
+    text = (value or "").strip()
+    if not text:
+        return 0.0
+    seconds = parse_time(text)
+    if seconds < 0:
+        raise EngineError("Длительность не может быть отрицательной")
+    return seconds
 
 
 def parse_time(value: str) -> float:
@@ -1510,8 +1667,7 @@ def run_ffmpeg(args: Sequence[str], log: LogCallback,
     if should_cancel is not None:
         while proc.poll() is None:
             if should_cancel():
-                proc.kill()
-                proc.wait()
+                _stop_ffmpeg(proc)
                 raise CancelledError("Обработка прервана пользователем")
             try:
                 proc.wait(timeout=0.2)
@@ -1528,8 +1684,180 @@ def run_ffmpeg(args: Sequence[str], log: LogCallback,
         raise EngineError(detail or f"ffmpeg завершился с кодом {proc.returncode}")
 
 
+def _stop_ffmpeg(proc: "subprocess.Popen[str]",
+                 grace: float = 10.0) -> None:
+    """Останавливает ffmpeg так, чтобы файл остался читаемым.
+
+    SIGKILL обрывает запись на середине: у mp3 не дописывается служебный
+    заголовок, и файл не открывается. SIGINT ffmpeg воспринимает как штатное
+    завершение — дописывает контейнер и выходит. Ждём `grace` секунд (на
+    живом источнике нужно время на сброс буферов), и только потом убиваем.
+    """
+    if proc.poll() is not None:
+        return
+    try:
+        proc.send_signal(signal.SIGINT)
+    except (OSError, ValueError):
+        pass
+    try:
+        proc.wait(timeout=grace)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        proc.kill()
+        proc.wait(timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 def _quote(part: str) -> str:
     return f'"{part}"' if any(ch in part for ch in ' "') else part
+
+
+def measure_max_volume(path: str) -> float:
+    """Максимальный уровень файла в dBFS (≈ -91 для цифровой тишины).
+
+    Нужен, чтобы отличить «записалось» от «записалась тишина»: файл с тишиной
+    формально не пустой, и без этой проверки пользователь получил бы
+    нерабочий результат без единого сообщения.
+    """
+    cmd = [FFMPEG, "-hide_banner", "-nostdin", "-loglevel", "info",
+           "-i", path, "-af", "volumedetect", "-f", "null", "-"]
+    try:
+        result = subprocess.run(cmd, stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        return 0.0
+    match = re.search(r"max_volume:\s*(-?\d+(?:\.\d+)?)\s*dB",
+                      result.stderr or "")
+    if not match:
+        return 0.0
+    return float(match.group(1))
+
+
+def record_audio(target: str, step: RecordStep, log: LogCallback,
+                 should_cancel: Optional[CancelCheck] = None,
+                 source_name: str = "") -> str:
+    """Записывает системный звук в `target` и возвращает путь к файлу.
+
+    Автостоп по тишине делает не фильтр, а сам код: `silenceremove` корректно
+    завершает поток, но живой источник (`-f pulse`) не заканчивается никогда,
+    поэтому ffmpeg продолжает читать устройство и процесс не выходит
+    (проверено: файл готов, а процесс живёт до таймаута). Поэтому пишем
+    порциями и после каждой порции смотрим уровень: тишина дольше заданной —
+    останавливаем запись.
+    """
+    check_binaries(needs_record=True)
+    source = source_name or step.source or default_monitor_source()
+    if step.mode == RECORD_MODE_MANUAL:
+        return _record_until_stopped(target, step, log, should_cancel, source)
+    return _record_until_silence(target, step, log, should_cancel, source)
+
+
+def _record_until_stopped(target: str, step: RecordStep, log: LogCallback,
+                          should_cancel: Optional[CancelCheck],
+                          source: str) -> str:
+    """Ручной режим: пишем непрерывно, пока не нажали «Стоп»."""
+    args = build_record_args(target, step, source)
+    try:
+        run_ffmpeg(args, log, should_cancel)
+    except CancelledError:
+        # Остановка по кнопке — штатное завершение: файл уже содержит запись.
+        if not os.path.isfile(target) or os.path.getsize(target) == 0:
+            raise
+        log(f"Запись остановлена пользователем: {os.path.basename(target)}")
+    _ensure_recorded(target, step)
+    log(f"Записано: {target}")
+    return target
+
+
+def _record_until_silence(target: str, step: RecordStep, log: LogCallback,
+                          should_cancel: Optional[CancelCheck],
+                          source: str) -> str:
+    """Режим тишины: пишем порциями, пока не наступит устойчивая тишина.
+
+    Порция короткая (0.5 с), поэтому автостоп срабатывает с точностью до
+    неё, а накопление в памяти не требуется — каждая порция сразу ложится
+    в общий файл через concat.
+    """
+    workdir = tempfile.mkdtemp(prefix="ffmw_rec_")
+    chunk_seconds = 0.5
+    max_seconds = step.max_seconds or 0.0
+    silent_for = 0.0
+    heard_sound = False
+    chunks: List[str] = []
+    started = time.monotonic()
+    try:
+        log("Слушаю системный звук — запись начнётся с первого звука")
+        while True:
+            if should_cancel is not None and should_cancel():
+                log("Запись остановлена пользователем")
+                break
+            elapsed = time.monotonic() - started
+            if max_seconds and elapsed >= max_seconds:
+                log(f"Достигнут предел записи: {max_seconds:g} с")
+                break
+            chunk = os.path.join(workdir, f"part_{len(chunks):04d}.wav")
+            chunk_step = replace(step, mode=RECORD_MODE_MANUAL,
+                                 max_seconds=chunk_seconds)
+            try:
+                run_ffmpeg(build_record_args(chunk, chunk_step, source),
+                           log)
+            except EngineError as exc:
+                raise EngineError(f"Запись прервалась: {exc}") from exc
+            level = measure_max_volume(chunk)
+            chunks.append(chunk)
+            if level >= step.silence_db:
+                heard_sound = True
+                silent_for = 0.0
+            elif heard_sound:
+                # Тишина считается только после первого звука: иначе запись
+                # остановилась бы до того, как пользователь включит трек.
+                silent_for += chunk_seconds
+                if silent_for >= step.silence_seconds:
+                    log(f"Тишина {silent_for:.1f} с — останавливаю запись")
+                    break
+        if not heard_sound:
+            raise EngineError(
+                "Звук не обнаружен. Проверьте, что воспроизведение идёт, и "
+                f"что выбран нужный источник (порог {step.silence_db:g} dB)")
+        _concat_chunks(chunks, target, log)
+        _ensure_recorded(target, step)
+        log(f"Записано: {target}")
+        return target
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+def _concat_chunks(chunks: Sequence[str], target: str, log: LogCallback) -> None:
+    """Склеивает порции в один файл без перекодирования."""
+    if not chunks:
+        raise EngineError("Запись не дала ни одной порции звука")
+    if len(chunks) == 1:
+        run_ffmpeg(["-y", "-i", chunks[0], "-c:a", "libmp3lame",
+                    "-b:a", RECORD_BITRATE, target], log)
+        return
+    list_path = os.path.join(os.path.dirname(chunks[0]), "parts.txt")
+    with open(list_path, "w", encoding="utf-8") as handle:
+        for path in chunks:
+            handle.write(f"file '{os.path.abspath(path)}'\n")
+    run_ffmpeg(["-y", "-f", "concat", "-safe", "0", "-i", list_path,
+                "-c:a", "libmp3lame", "-b:a", RECORD_BITRATE, target], log)
+
+
+def _ensure_recorded(target: str, step: RecordStep) -> None:
+    """Файл должен существовать и содержать звук, а не тишину."""
+    if not os.path.isfile(target) or os.path.getsize(target) == 0:
+        raise EngineError(
+            "Запись не дала звука: проверьте, что воспроизведение идёт и "
+            "выбран правильный источник")
+    level = measure_max_volume(target)
+    if level < SILENCE_FLOOR_DB:
+        raise EngineError(
+            "Запись получилась без звука. Проверьте, что воспроизведение "
+            "действительно идёт, и что выбран нужный источник "
+            f"(порог тишины {step.silence_db:g} dB, в записи {level:.1f} dB)")
 
 
 class Pipeline:
@@ -1541,13 +1869,15 @@ class Pipeline:
         self.should_cancel = should_cancel
 
     def run(self, source: str, steps: Sequence[object], target: str) -> None:
-        check_binaries()
+        needs_record = any(isinstance(step, RecordStep) for step in steps)
+        check_binaries(needs_record=needs_record)
         if not steps:
             raise EngineError("Не выбрано ни одного инструмента преобразования")
-        # Первым шагом может быть загрузка по ссылке — тогда исходный файл
-        # появится только после её выполнения, и проверять его заранее нельзя.
-        starts_with_download = isinstance(steps[0], DownloadStep)
-        if not starts_with_download and not os.path.isfile(source):
+        # Первым шагом может быть загрузка по ссылке или запись звука — тогда
+        # исходный файл появится только после их выполнения, и проверять его
+        # заранее нельзя.
+        starts_without_file = isinstance(steps[0], (DownloadStep, RecordStep))
+        if not starts_without_file and not os.path.isfile(source):
             raise EngineError(f"Исходный файл не найден: {source}")
 
         os.makedirs(os.path.dirname(os.path.abspath(target)), exist_ok=True)
@@ -1568,6 +1898,16 @@ class Pipeline:
                     current = download_media(
                         step.url, dest, step.format_spec, step.merge_ext,
                         step.remux_ext, self.log, self.should_cancel)
+                    continue
+
+                if isinstance(step, RecordStep):
+                    # Запись — тоже отдельная ветка: входного файла нет,
+                    # а длительность определяет тишина или кнопка «Стоп».
+                    dest = target if last else os.path.join(
+                        workdir, f"record_{index}.mp3")
+                    self.log(f"--- Шаг {index}/{len(steps)}: {step.label} ---")
+                    current = record_audio(dest, step, self.log,
+                                           self.should_cancel)
                     continue
 
                 streams = probe_streams(current)
