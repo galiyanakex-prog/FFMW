@@ -39,8 +39,10 @@ MAX_DOWNLOAD_ROWS = 10
 LOG_DEFAULT_LINES = 5
 
 # Вариант «Конечного формата»: картинку выкинуть, оставить только звук.
+# Название подчёркивает разницу с «Без видео»: здесь дорожка удаляется, а там
+# заменяется чёрным экраном.
 # Пустое значение понимает движок (см. eng.AUDIO_ONLY_FORMAT).
-AUDIO_ONLY_CHOICE = "— только звук —"
+AUDIO_ONLY_CHOICE = "— только звук (убрать видео) —"
 
 # Разумный предел: больше десяти шагов в одном окне уже нечитаемо.
 MAX_ROWS = 10
@@ -68,6 +70,9 @@ class RowPanel(ttk.Frame):
         self.audio_quality: dict[str, tk.StringVar] = {}
         self.combo_video_quality: dict[str, ttk.Combobox] = {}
         self.combo_audio_quality: dict[str, ttk.Combobox] = {}
+        # Профили качества: по ним пересобираются списки при смене исходника.
+        self.video_profile: dict[str, type] = {}
+        self.audio_profile: dict[str, type] = {}
         # Какие дорожки есть в исходном файле — по ним гасятся списки качества.
         self._has_video = True
         self._has_audio = True
@@ -108,36 +113,83 @@ class RowPanel(ttk.Frame):
 
     # ---------------------------------------------------------------- строки
     def _add_quality_controls(self, frame: ttk.Frame, tool: str, row: int,
-                              column: int, video_default: str,
-                              video_values: list[str] | None = None) -> None:
+                              column: int,
+                              video_profile=eng.VideoQuality,
+                              audio_profile=eng.AudioQuality) -> None:
         """Добавляет в фрейм инструмента пару «Качество видео / Качество звука».
 
-        Списки общие для всех режимов: у видео это шкала CRF, у звука —
-        битрейт. Доступность каждого списка зависит от дорожек исходника
+        Списки берёт из классов-профилей движка (`eng.VideoQuality`,
+        `eng.AudioQuality` и их наследников), поэтому набор вариантов у всех
+        инструментов обязан одинаковым — расхождение возможно только там, где
+        его сознательно задаёт наследник (см. `eng.VolumeVideoQuality`).
+        Доступность каждого списка зависит от дорожек исходника
         (см. `set_streams`): в аудиофайле выбор качества видео не нужен.
         """
         ttk.Label(frame, text="Качество видео:").grid(
             row=row, column=column, sticky="w", pady=(4, 0))
-        video_var = tk.StringVar(value=video_default)
+        video_var = tk.StringVar(value=video_profile.default)
         video_combo = ttk.Combobox(frame, textvariable=video_var, width=12,
                                    state="readonly",
-                                   values=(video_values or
-                                           list(eng.VIDEO_QUALITIES)))
+                                   values=video_profile.choices())
         video_combo.grid(row=row, column=column + 1, padx=(4, 12), pady=(4, 0))
 
         ttk.Label(frame, text="Качество звука:").grid(
             row=row, column=column + 2, sticky="w", pady=(4, 0))
-        audio_var = tk.StringVar(value=eng.DEFAULT_AUDIO_QUALITY)
+        audio_var = tk.StringVar(value=audio_profile.default)
         audio_combo = ttk.Combobox(frame, textvariable=audio_var, width=12,
                                    state="readonly",
-                                   values=list(eng.AUDIO_QUALITIES))
+                                   values=audio_profile.choices())
         audio_combo.grid(row=row, column=column + 3, padx=(4, 0), pady=(4, 0))
 
         self.video_quality[tool] = video_var
         self.audio_quality[tool] = audio_var
         self.combo_video_quality[tool] = video_combo
         self.combo_audio_quality[tool] = audio_combo
+        # Профиль нужен позже: по нему пересобираем values, когда у исходника
+        # меняется набор дорожек.
+        self.video_profile[tool] = video_profile
+        self.audio_profile[tool] = audio_profile
         self._sync_quality_state(tool)
+
+    def _available_choices(self, tool: str, stream: str) -> list[str]:
+        """Пункты списка, осмысленные для текущих дорожек исходника.
+
+        `ttk.Combobox` не умеет гасить отдельный пункт, поэтому недоступные
+        варианты убираются из `values` целиком: пользователь не должен видеть
+        «Без видео» в аудиофайле или «Без звука» там, где звука уже нет.
+        """
+        profile = (self.video_profile if stream == "video"
+                   else self.audio_profile)[tool]
+        choices = list(profile.choices())
+        has_video = self._has_video
+        if tool == "Конвертация" and (
+                self._is_audio_only_convert()
+                or self.fmt.get() in eng.AUDIO_FORMATS):
+            has_video = False
+        if stream == "video":
+            # «Без видео» — режим только для видеофайлов (решение оператора).
+            if not has_video:
+                choices = [c for c in choices if c != eng.NO_VIDEO]
+        elif not self._has_audio:
+            choices = [c for c in choices if c != eng.NO_AUDIO]
+        return choices
+
+    def _apply_choices(self, tool: str, stream: str) -> None:
+        """Пересобирает список и чинит выбранное значение, если оно исчезло."""
+        profile = (self.video_profile if stream == "video"
+                   else self.audio_profile)[tool]
+        combo = (self.combo_video_quality if stream == "video"
+                 else self.combo_audio_quality).get(tool)
+        var = (self.video_quality if stream == "video"
+               else self.audio_quality).get(tool)
+        if combo is None or var is None:
+            return
+        choices = self._available_choices(tool, stream)
+        if list(combo["values"]) != choices:
+            combo.config(values=choices)
+        if var.get() not in choices:
+            var.set(profile.default if profile.default in choices
+                    else choices[0])
 
     def _sync_quality_state(self, tool: str) -> None:
         """Гасит список качества, если соответствующей дорожки не будет на выходе.
@@ -152,12 +204,20 @@ class RowPanel(ttk.Frame):
                 video_ok = False
             else:
                 video_ok = self._has_video
-        video = self.combo_video_quality.get(tool)
-        audio = self.combo_audio_quality.get(tool)
-        if video is not None:
-            video.config(state="readonly" if video_ok else "disabled")
-        if audio is not None:
-            audio.config(state="readonly" if audio_ok else "disabled")
+        for stream, allowed in (("video", video_ok), ("audio", audio_ok)):
+            self._apply_choices(tool, stream)
+            combo = (self.combo_video_quality if stream == "video"
+                     else self.combo_audio_quality).get(tool)
+            if combo is not None:
+                combo.config(state="readonly" if allowed else "disabled")
+        if tool == "Громкость":
+            self._sync_volume_controls()
+
+    def _sync_volume_controls(self) -> None:
+        """Без аудиодорожки менять громкость нечего — гасим поле и пресеты."""
+        state = "normal" if self._has_audio else "disabled"
+        for widget in (self.volume_entry, *self.volume_presets):
+            widget.config(state=state)
 
     def set_streams(self, streams: "eng.Streams | None") -> None:
         """Сообщает строке, какие дорожки есть в выбранном исходном файле."""
@@ -191,8 +251,7 @@ class RowPanel(ttk.Frame):
         self.trim_end.insert(0, "00:00:10")
         ttk.Label(frame, text="(ЧЧ:ММ:СС)",
                   style="Hint.TLabel").grid(row=0, column=4, sticky="w")
-        self._add_quality_controls(frame, "Обрезка", row=1, column=0,
-                                   video_default=eng.DEFAULT_VIDEO_QUALITY)
+        self._add_quality_controls(frame, "Обрезка", row=1, column=0)
         self.frames["Обрезка"] = frame
 
     def _build_convert(self) -> None:
@@ -214,15 +273,14 @@ class RowPanel(ttk.Frame):
             frame, text=self._convert_hint_text(), style="Hint.TLabel")
         self.convert_hint.grid(row=0, column=2, sticky="w")
         # Качество теперь задаётся общими списками ниже (см. _add_quality_controls).
-        self._add_quality_controls(frame, "Конвертация", row=1, column=0,
-                                   video_default=eng.DEFAULT_VIDEO_QUALITY)
+        self._add_quality_controls(frame, "Конвертация", row=1, column=0)
         self.fmt.trace_add("write", lambda *_: self._format_changed())
         self.frames["Конвертация"] = frame
 
     @staticmethod
     def _convert_hint_text() -> str:
-        return (f"«{AUDIO_ONLY_CHOICE}» — вырезать картинку, оставив звук "
-                "в текущем контейнере")
+        return (f"«{AUDIO_ONLY_CHOICE}» — удалить картинку; "
+                f"«{eng.NO_VIDEO}» в качестве — заменить её чёрным экраном")
 
     def _is_audio_only_convert(self) -> bool:
         """Выбран ли режим «только звук» (явный вариант или пустой формат)."""
@@ -244,8 +302,7 @@ class RowPanel(ttk.Frame):
         self.picker_frame.grid(row=0, column=1, sticky="w", padx=(6, 0))
         self.file_label = ttk.Label(frame, text="", style="Hint.TLabel")
         self.file_label.grid(row=1, column=1, sticky="w", pady=(3, 0))
-        self._add_quality_controls(frame, "Склеивание", row=2, column=0,
-                                   video_default=eng.DEFAULT_VIDEO_QUALITY)
+        self._add_quality_controls(frame, "Склеивание", row=2, column=0)
         self.frames["Склеивание"] = frame
         self._refresh_files()
 
@@ -297,19 +354,21 @@ class RowPanel(ttk.Frame):
         frame = ttk.Frame(self)
         ttk.Label(frame, text="Громкость:").grid(row=0, column=0, sticky="w")
         self.volume = tk.StringVar(value="1.5")
-        ttk.Entry(frame, textvariable=self.volume, width=10).grid(
-            row=0, column=1, padx=6)
+        self.volume_entry = ttk.Entry(frame, textvariable=self.volume, width=10)
+        self.volume_entry.grid(row=0, column=1, padx=6)
+        # Пресеты запоминаем: без аудиодорожки гасить нужно и их тоже.
+        self.volume_presets: list[ttk.Button] = []
         for value in ("0.5", "1.0", "1.5", "2.0"):
-            ttk.Button(frame, text=value, width=5,
-                       command=lambda v=value: self.volume.set(v)).grid(
-                row=0, column=2, padx=2)
+            button = ttk.Button(frame, text=value, width=5,
+                                command=lambda v=value: self.volume.set(v))
+            button.grid(row=0, column=2, padx=2)
+            self.volume_presets.append(button)
         ttk.Label(frame, text="(1.0 = без изменений; можно %: 150%)",
                   style="Hint.TLabel").grid(row=0, column=3, padx=(8, 0))
         # У громкости картинку можно не трогать — добавляем вариант «copy».
         self._add_quality_controls(
             frame, "Громкость", row=1, column=0,
-            video_default=eng.COPY_QUALITY,
-            video_values=[eng.COPY_QUALITY, *eng.VIDEO_QUALITIES])
+            video_profile=eng.VolumeVideoQuality)
         self.frames["Громкость"] = frame
 
     def _build_speed(self) -> None:
@@ -324,8 +383,7 @@ class RowPanel(ttk.Frame):
                 row=0, column=2, padx=2)
         ttk.Label(frame, text="(множитель: 2.0 = вдвое быстрее)",
                   style="Hint.TLabel").grid(row=0, column=3, padx=(8, 0))
-        self._add_quality_controls(frame, "Скорость", row=1, column=0,
-                                   video_default=eng.DEFAULT_VIDEO_QUALITY)
+        self._add_quality_controls(frame, "Скорость", row=1, column=0)
         self.frames["Скорость"] = frame
 
     # ---------------------------------------------------------------- шаги
@@ -680,7 +738,7 @@ class App(ttk.Frame):
         style.configure("TLabelframe", padding=8)
 
     def _build_ui(self) -> None:
-        ttk.Label(self, text="FFmpeg: пакетное преобразование медиа",
+        ttk.Label(self, text="FFMW - FFmpeg Media Wizard",
                   style="Title.TLabel").grid(row=0, column=0, sticky="w")
 
         # --- перетаскиваемый разделитель: пользователь сам решает, сколько
@@ -715,8 +773,7 @@ class App(ttk.Frame):
         download_box.grid(row=0, column=0, sticky="ew", pady=(0, 4))
         download_box.columnconfigure(0, weight=1)
         ttk.Label(download_box,
-                  text="Каждая строка скачивается своей кнопкой: можно запустить "
-                       "несколько загрузок параллельно. Для VK/YouTube нужен yt-dlp.",
+                  text="можно запустить несколько загрузок параллельно",
                   style="Hint.TLabel").grid(row=0, column=0, sticky="w",
                                             padx=4, pady=(2, 4))
 
@@ -1334,7 +1391,7 @@ class App(ttk.Frame):
 
 def main() -> None:
     root = tk.Tk()
-    root.title("Программа преобразования FFmpeg")
+    root.title("FFMW - FFmpeg Media Wizard")
     root.geometry("980x760")
     root.minsize(860, 620)
     try:

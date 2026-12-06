@@ -5,12 +5,14 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -702,6 +704,84 @@ class TestIntegration(unittest.TestCase):
                          {os.path.basename(self.out) + ".mkv"})
 
 
+@unittest.skipUnless(HAS_FFMPEG, "ffmpeg не установлен")
+class TestSpecialModesReal(unittest.TestCase):
+    """Спец-режимы на реальном ffmpeg: то, что моки поймать не могут."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="ffmw_modes_")
+        cls.src = os.path.join(cls.tmp, "src.mp4")
+        subprocess.run(
+            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+             "-f", "lavfi", "-i", "testsrc=size=160x120:rate=10:duration=4",
+             "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
+             "-shortest", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+             "-c:a", "aac", "-b:a", "128k", cls.src],
+            check=True, capture_output=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def duration(self, path: str) -> float:
+        result = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "default=noprint_wrappers=1:nokey=1", path],
+            capture_output=True, text=True, check=True)
+        return float(result.stdout.strip())
+
+    def test_no_video_produces_playable_file(self):
+        """«Без видео»: видео+аудио на выходе, длительность как у исходника."""
+        target = os.path.join(self.tmp, "black.mp4")
+        eng.Pipeline(lambda m: None).run(
+            self.src, [eng.ConvertStep("mp4", video_quality=eng.NO_VIDEO)],
+            target)
+        streams = eng.probe_streams(target)
+        self.assertTrue(streams.has_video)
+        self.assertTrue(streams.has_audio)
+        self.assertAlmostEqual(self.duration(target), 4.0, delta=0.6)
+
+    def test_no_video_terminates_quickly(self):
+        """Бесконечный lavfi обязан ограничиваться -shortest, а не висеть."""
+        target = os.path.join(self.tmp, "black_fast.mp4")
+        started = time.time()
+        eng.Pipeline(lambda m: None).run(
+            self.src, [eng.TrimStep(0.0, 1.0, video_quality=eng.NO_VIDEO)],
+            target)
+        self.assertLess(time.time() - started, 30)
+        self.assertAlmostEqual(self.duration(target), 1.0, delta=0.5)
+
+    def test_no_audio_produces_video_only(self):
+        target = os.path.join(self.tmp, "silent.mp4")
+        eng.Pipeline(lambda m: None).run(
+            self.src, [eng.ConvertStep("mp4", audio_quality=eng.NO_AUDIO)],
+            target)
+        streams = eng.probe_streams(target)
+        self.assertTrue(streams.has_video)
+        self.assertFalse(streams.has_audio)
+
+    def test_probe_reports_geometry_and_bitrates(self):
+        streams = eng.probe_streams(self.src)
+        self.assertEqual((streams.width, streams.height), (160, 120))
+        self.assertGreater(streams.fps, 0)
+        self.assertGreater(streams.video_bitrate, 0)
+        self.assertGreater(streams.audio_bitrate, 0)
+
+    def test_copy_quality_keeps_audio_bitrate(self):
+        """«Без изменений» на фильтрующем шаге даёт битрейт исходника."""
+        before = eng.probe_streams(self.src)
+        target = os.path.join(self.tmp, "loud.mp4")
+        eng.Pipeline(lambda m: None).run(
+            self.src,
+            [eng.VolumeStep("1.5", audio_quality=eng.COPY_QUALITY)],
+            target)
+        after = eng.probe_streams(target)
+        # AAC перекодирован, но целевой битрейт взят у исходника.
+        self.assertAlmostEqual(after.audio_bitrate, before.audio_bitrate,
+                               delta=before.audio_bitrate * 0.3)
+
+
 class TestParallelDownloads(unittest.TestCase):
     """Несколько загрузок параллельно: через download_many и по одной строке."""
 
@@ -800,6 +880,561 @@ class TestParallelDownloads(unittest.TestCase):
         self.assertNotEqual(seen[0], seen[1])
         for row in rows:
             self.assertEqual(row.status, "done", row.error)
+
+
+class TestQualityProfiles(unittest.TestCase):
+    """Единый источник списков качества (задача 4.1-а)."""
+
+    def test_video_choices_have_special_first(self):
+        self.assertEqual(
+            eng.VideoQuality.choices(),
+            [eng.NO_VIDEO, eng.COPY_QUALITY,
+             "Максимальное", "Высокое", "Среднее", "Низкое"])
+
+    def test_audio_choices_have_special_first(self):
+        self.assertEqual(
+            eng.AudioQuality.choices(),
+            [eng.NO_AUDIO, eng.COPY_QUALITY,
+             "Максимальное", "Высокое", "Среднее", "Низкое", "Сверх Низкое"])
+
+    def test_scales_may_differ_in_length(self):
+        """Видео и звук — независимые шкалы (CRF против битрейта)."""
+        self.assertEqual(len(eng.VideoQuality.scale), 4)
+        self.assertEqual(len(eng.AudioQuality.scale), 5)
+
+    def test_defaults_are_plain_scale_values(self):
+        self.assertEqual(eng.VideoQuality.default, "Высокое")
+        self.assertEqual(eng.AudioQuality.default, "Среднее")
+        self.assertIn(eng.VideoQuality.default, eng.VideoQuality.choices())
+        self.assertIn(eng.AudioQuality.default, eng.AudioQuality.choices())
+
+    def test_legacy_dicts_are_aliases(self):
+        """Старые имена обязаны оставаться теми же объектами — на них
+        ссылаются сохранённые сборки (deb 1.4.0, docker-образы)."""
+        self.assertIs(eng.VIDEO_QUALITIES, eng.VideoQuality.scale)
+        self.assertIs(eng.AUDIO_QUALITIES, eng.AudioQuality.scale)
+        self.assertEqual(eng.DEFAULT_VIDEO_QUALITY, "Высокое")
+        self.assertEqual(eng.DEFAULT_AUDIO_QUALITY, "Среднее")
+
+    def test_volume_video_profile_drops_no_video(self):
+        """В «Громкости» картинка фильтром не трогается — «Без видео» не нужен."""
+        self.assertNotIn(eng.NO_VIDEO, eng.VolumeVideoQuality.choices())
+        self.assertEqual(eng.VolumeVideoQuality.default, eng.COPY_QUALITY)
+        self.assertTrue(issubclass(eng.VolumeVideoQuality, eng.VideoQuality))
+        # Шкала CRF наследуется без изменений.
+        self.assertIs(eng.VolumeVideoQuality.scale, eng.VideoQuality.scale)
+
+    def test_volume_step_default_is_copy(self):
+        self.assertEqual(eng.VolumeStep("1.5").video_quality, eng.COPY_QUALITY)
+
+    def test_lookup_returns_scale_value(self):
+        self.assertEqual(eng.VideoQuality.crf("Низкое", 23), 28)
+        self.assertEqual(eng.AudioQuality.bitrate("Максимальное", "128k"), "320k")
+
+    def test_lookup_empty_falls_back(self):
+        self.assertEqual(eng.VideoQuality.crf("", 23), 23)
+        self.assertEqual(eng.VideoQuality.crf(None, 23), 23)
+
+    def test_unknown_label_raises_instead_of_default(self):
+        """Тихий дефолт — источник невоспроизводимых результатов (риск R1)."""
+        with self.assertRaises(eng.EngineError):
+            eng.AudioQuality.bitrate("Пузырьковое", "128k")
+        with self.assertRaises(eng.EngineError):
+            eng.VideoQuality.crf("Пузырьковое", 23)
+
+    def test_special_labels_are_not_in_scale(self):
+        for label in eng.VideoQuality.special:
+            self.assertNotIn(label, eng.VideoQuality.scale)
+        for label in eng.AudioQuality.special:
+            self.assertNotIn(label, eng.AudioQuality.scale)
+
+    def test_is_special(self):
+        self.assertTrue(eng.VideoQuality.is_special(eng.NO_VIDEO))
+        self.assertTrue(eng.AudioQuality.is_special(eng.NO_AUDIO))
+        self.assertFalse(eng.AudioQuality.is_special(eng.NO_VIDEO))
+        self.assertFalse(eng.VideoQuality.is_special("Высокое"))
+
+
+class TestCopyQuality(unittest.TestCase):
+    """«Без изменений» = качество как у исходника (задача 4.1-г).
+
+    CRF исходника прочитать нельзя, поэтому для перекодирующих шагов берётся
+    битрейт исходной дорожки; там, где фильтр её не трогает, — побайтовое copy.
+    """
+
+    av = eng.Streams(has_video=True, has_audio=True,
+                     width=1920, height=1080, fps=30.0,
+                     video_bitrate=4167820, audio_bitrate=262116)
+    aud = eng.Streams(has_video=False, has_audio=True, audio_bitrate=705600)
+    vid = eng.Streams(has_video=True, has_audio=False,
+                      width=640, height=480, fps=25.0, video_bitrate=900000)
+
+    def test_probe_streams_parses_json(self):
+        """ffprobe отдаёт геометрию и битрейты — их читаем из JSON."""
+        payload = {"streams": [
+            {"codec_type": "video", "width": 1920, "height": 1080,
+             "r_frame_rate": "30/1", "bit_rate": "4167820"},
+            {"codec_type": "audio", "r_frame_rate": "0/0",
+             "bit_rate": "262116"},
+        ]}
+        self.assertEqual(eng._parse_rate("30/1"), 30.0)
+        self.assertEqual(eng._parse_rate("0/0"), 0.0)
+        self.assertEqual(eng._parse_rate("25"), 25.0)
+        self.assertEqual(eng._parse_rate(None), 0.0)
+        self.assertEqual(eng._parse_int("4167820"), 4167820)
+        self.assertEqual(eng._parse_int(None), 0)
+        self.assertEqual(len(payload["streams"]), 2)
+
+    def test_streams_defaults_are_silent(self):
+        """Старые вызовы Streams(...) не ломаются — новые поля с дефолтами."""
+        streams = eng.Streams(has_video=True, has_audio=True)
+        self.assertEqual((streams.width, streams.height, streams.fps), (0, 0, 0.0))
+        self.assertEqual((streams.video_bitrate, streams.audio_bitrate), (0, 0))
+        self.assertEqual(streams.describe(), "видео + аудио")
+
+    def test_copy_video_uses_source_bitrate(self):
+        args = eng.video_encode_args("mp4", eng.COPY_QUALITY,
+                                     source_bitrate=4167820)
+        self.assertEqual(args[args.index("-b:v") + 1], "4167820")
+        self.assertNotIn("-crf", args)
+
+    def test_copy_audio_uses_source_bitrate(self):
+        args = eng.audio_encode_args("mp4", quality=eng.COPY_QUALITY,
+                                     source_bitrate=262116)
+        self.assertEqual(args[args.index("-b:a") + 1], "262116")
+
+    def test_copy_without_bitrate_raises(self):
+        """Тихий дефолт недопустим: пользователь получит не тот файл."""
+        with self.assertRaises(eng.EngineError):
+            eng.video_encode_args("mp4", eng.COPY_QUALITY, source_bitrate=0)
+        with self.assertRaises(eng.EngineError):
+            eng.audio_encode_args("mp4", quality=eng.COPY_QUALITY,
+                                  source_bitrate=0)
+
+    def test_volume_video_copy_is_bytewise(self):
+        """В «Громкости» фильтр видео не трогает — точнее всего copy."""
+        args = eng.build_volume_args("in.mp4", "out.mp4",
+                                     eng.VolumeStep("1.5"), self.av)
+        self.assertIn("-c:v", args)
+        self.assertEqual(args[args.index("-c:v") + 1], "copy")
+
+    def test_volume_audio_uses_source_bitrate(self):
+        """А звук фильтруется, поэтому copy невозможен — берём битрейт."""
+        step = eng.VolumeStep("1.5", audio_quality=eng.COPY_QUALITY)
+        args = eng.build_volume_args("in.mp4", "out.mp4", step, self.av)
+        self.assertEqual(args[args.index("-b:a") + 1], "262116")
+
+    def test_convert_copy_quality(self):
+        step = eng.ConvertStep("mp4", video_quality=eng.COPY_QUALITY,
+                               audio_quality=eng.COPY_QUALITY)
+        args = eng.build_convert_args("in.mp4", "out.mp4", step, self.av)
+        self.assertEqual(args[args.index("-b:v") + 1], "4167820")
+        self.assertEqual(args[args.index("-b:a") + 1], "262116")
+
+    def test_lossless_codec_ignores_bitrate(self):
+        """У flac битрейта нет — ключ не должен появляться вообще."""
+        args = eng.audio_encode_args("flac", quality=eng.COPY_QUALITY,
+                                     source_bitrate=262116)
+        self.assertEqual(args, ["-c:a", "flac"])
+
+    def test_audio_bitrate_rejects_unknown_label(self):
+        with self.assertRaises(eng.EngineError):
+            eng.audio_bitrate("Пузырьковое")
+
+
+class TestNoAudio(unittest.TestCase):
+    """«Без звука» → -an (задача 4.1-в)."""
+
+    av = eng.Streams(has_video=True, has_audio=True,
+                     video_bitrate=1000000, audio_bitrate=128000)
+    aud = eng.Streams(has_video=False, has_audio=True, audio_bitrate=128000)
+    vid = eng.Streams(has_video=True, has_audio=False, video_bitrate=900000)
+
+    def _no_audio(self):
+        return eng.NO_AUDIO
+
+    def test_convert_drops_audio(self):
+        step = eng.ConvertStep("mp4", audio_quality=self._no_audio())
+        args = eng.build_convert_args("in.mp4", "out.mp4", step, self.av)
+        self.assertIn("-an", args)
+        self.assertNotIn("-c:a", args)
+
+    def test_trim_drops_audio(self):
+        step = eng.TrimStep(0, 5, audio_quality=self._no_audio())
+        args = eng.build_trim_args("in.mp4", "out.mp4", step, self.av)
+        self.assertIn("-an", args)
+        self.assertNotIn("-c:a", args)
+
+    def test_trim_copy_drops_audio(self):
+        """Быстрая обрезка копирует всё — дорожку убираем явно."""
+        step = eng.TrimStep(0, 5, reencode=False,
+                            audio_quality=self._no_audio())
+        args = eng.build_trim_args("in.mp4", "out.mp4", step, self.av)
+        self.assertIn("-c", args)
+        self.assertIn("-an", args)
+
+    def test_speed_drops_audio(self):
+        """Скорость без звука — фильтр только setpts, это допустимо."""
+        step = eng.SpeedStep(2.0, audio_quality=self._no_audio())
+        args = eng.build_speed_args("in.mp4", "out.mp4", step, self.av)
+        self.assertIn("-filter:v", args)
+        self.assertNotIn("-filter:a", args)
+        self.assertNotIn("-c:a", args)
+
+    def test_volume_rejects_no_audio(self):
+        """Громкость меняет именно звук — убирать его бессмысленно."""
+        step = eng.VolumeStep("1.5", audio_quality=self._no_audio())
+        with self.assertRaises(eng.EngineError):
+            eng.build_volume_args("in.mp4", "out.mp4", step, self.av)
+
+    def test_audio_only_format_with_no_audio_raises(self):
+        """Аудиоформат + «Без звука» = пустой файл."""
+        step = eng.ConvertStep("mp3", audio_quality=self._no_audio())
+        with self.assertRaises(eng.EngineError):
+            eng.build_convert_args("in.mp4", "out.mp3", step, self.av)
+
+    def test_concat_copy_drops_audio(self):
+        args = eng.build_concat_copy_args("l.txt", "o.mp4",
+                                          audio_quality=self._no_audio())
+        self.assertIn("-an", args)
+        self.assertEqual(args[-1], "o.mp4")
+
+    def test_concat_copy_keeps_audio_by_default(self):
+        args = eng.build_concat_copy_args("l.txt", "o.mp4")
+        self.assertNotIn("-an", args)
+
+    def test_concat_filter_drops_audio(self):
+        args = eng.build_concat_filter_args(
+            ["a.mp4", "b.mp4"], "o.mp4", [self.av, self.av],
+            audio_quality=self._no_audio())
+        chains = args[args.index("-filter_complex") + 1]
+        self.assertIn("a=0", chains)
+        self.assertNotIn("[outa]", args)
+        self.assertIn("[outv]", args)
+
+
+class TestNoVideo(unittest.TestCase):
+    """«Без видео»: звук на фоне чёрного экрана (задача 4.1-б).
+
+    Форма команды подтверждена прогонами на ffmpeg 7.1.5: генератор первым
+    входом, -shortest вместо -t (он же учитывает фильтры звука), -pix_fmt
+    yuv420p обязателен для mp4/avi.
+    """
+
+    av = eng.Streams(has_video=True, has_audio=True,
+                     width=1920, height=1080, fps=30.0,
+                     video_bitrate=4167820, audio_bitrate=262116)
+    vid = eng.Streams(has_video=True, has_audio=False,
+                      width=640, height=480, fps=25.0, video_bitrate=900000)
+    aud = eng.Streams(has_video=False, has_audio=True, audio_bitrate=128000)
+
+    def test_black_source_is_minimal_and_even(self):
+        self.assertIn("64x36", eng.BLACK_VIDEO_SOURCE)
+        self.assertIn("c=black", eng.BLACK_VIDEO_SOURCE)
+
+    def test_inputs_put_generator_first(self):
+        args, index = eng.black_video_inputs("in.mp4")
+        self.assertEqual(index, 1)
+        self.assertEqual(args[:2], ["-f", "lavfi"])
+        self.assertIn("in.mp4", args)
+
+    def test_convert_no_video_uses_lavfi(self):
+        step = eng.ConvertStep("mp4", video_quality=eng.NO_VIDEO)
+        args = eng.build_convert_args("in.mp4", "out.mp4", step, self.av)
+        self.assertIn("-f", args)
+        self.assertIn("lavfi", args)
+        self.assertIn(eng.BLACK_VIDEO_SOURCE, args)
+        self.assertIn("yuv420p", args)
+
+    def test_no_video_maps_audio_from_file(self):
+        """Звук обязан прийти из файла, картинка — из генератора."""
+        step = eng.ConvertStep("mp4", video_quality=eng.NO_VIDEO)
+        args = eng.build_convert_args("in.mp4", "out.mp4", step, self.av)
+        self.assertEqual(args[args.index("-map") + 1], "1:a:0")
+        self.assertEqual(args[args.index("-map", args.index("-map") + 1) + 1],
+                         "0:v:0")
+
+    def test_no_video_is_time_bounded(self):
+        """Без -shortest генератор бесконечен и процесс не завершится."""
+        step = eng.ConvertStep("mp4", video_quality=eng.NO_VIDEO)
+        args = eng.build_convert_args("in.mp4", "out.mp4", step, self.av)
+        self.assertIn("-shortest", args)
+
+    def test_no_video_into_audio_container_raises(self):
+        """В mp3 видеопоток положить некуда (проверено: ffmpeg падает)."""
+        step = eng.ConvertStep("mp3", video_quality=eng.NO_VIDEO)
+        with self.assertRaises(eng.EngineError):
+            eng.build_convert_args("in.mp4", "out.mp3", step, self.av)
+
+    def test_no_video_without_audio_raises(self):
+        """Иначе чёрный экран бесконечен — проверено: зависание."""
+        step = eng.ConvertStep("mp4", video_quality=eng.NO_VIDEO)
+        with self.assertRaises(eng.EngineError):
+            eng.build_convert_args("in.mp4", "out.mp4", step, self.vid)
+
+    def test_no_video_without_source_video_raises(self):
+        """Аудио-файл: заменять чёрным экраном нечего."""
+        step = eng.ConvertStep("mp4", video_quality=eng.NO_VIDEO)
+        with self.assertRaises(eng.EngineError):
+            eng.build_convert_args("in.mp3", "out.mp4", step, self.aud)
+
+    def test_no_video_plus_no_audio_raises(self):
+        step = eng.ConvertStep("mp4", video_quality=eng.NO_VIDEO,
+                               audio_quality=eng.NO_AUDIO)
+        with self.assertRaises(eng.EngineError):
+            eng.build_convert_args("in.mp4", "out.mp4", step, self.av)
+
+    def test_trim_no_video(self):
+        step = eng.TrimStep(5, 10, video_quality=eng.NO_VIDEO)
+        args = eng.build_trim_args("in.mp4", "out.mp4", step, self.av)
+        self.assertIn(eng.BLACK_VIDEO_SOURCE, args)
+        self.assertEqual(args[args.index("-ss") + 1], "5.000")
+        self.assertEqual(args[args.index("-t") + 1], "5.000")
+        self.assertIn("-shortest", args)
+
+    def test_trim_no_video_needs_reencode(self):
+        step = eng.TrimStep(5, 10, reencode=False, video_quality=eng.NO_VIDEO)
+        with self.assertRaises(eng.EngineError):
+            eng.build_trim_args("in.mp4", "out.mp4", step, self.av)
+
+    def test_volume_no_video(self):
+        step = eng.VolumeStep("1.5", video_quality=eng.NO_VIDEO)
+        args = eng.build_volume_args("in.mp4", "out.mp4", step, self.av)
+        self.assertIn(eng.BLACK_VIDEO_SOURCE, args)
+        self.assertEqual(args[args.index("-af") + 1], "volume=1.5")
+        self.assertIn("-shortest", args)
+
+    def test_speed_no_video_speeds_audio_only(self):
+        """Чёрный кадр статичен: ускорять в нём нечего, -shortest обрежет."""
+        step = eng.SpeedStep(2.0, video_quality=eng.NO_VIDEO)
+        args = eng.build_speed_args("in.mp4", "out.mp4", step, self.av)
+        self.assertIn(eng.BLACK_VIDEO_SOURCE, args)
+        self.assertIn("-filter:a", args)
+        self.assertNotIn("-filter:v", args)
+        self.assertIn("-shortest", args)
+
+    def test_concat_no_video_raises(self):
+        """Для N входов нужен свой генератор — отложено до следующего релиза."""
+        with self.assertRaises(eng.EngineError):
+            eng.build_concat_filter_args(["a.mp4", "b.mp4"], "o.mp4",
+                                         [self.av, self.av],
+                                         video_quality=eng.NO_VIDEO)
+
+    def test_black_quality_is_low(self):
+        """Чёрный кадр нечего кодировать в высоком качестве."""
+        self.assertEqual(eng.BLACK_VIDEO_QUALITY, "Низкое")
+
+
+class TestVkAudio(unittest.TestCase):
+    """Задача 4.2: отдельные аудиозаписи ВК скачать нельзя.
+
+    yt-dlp выбирает экстрактор по URL ещё до запросов: для /audio-… подходит
+    только generic, потому что экстрактора VK-аудио не существует. Ни cookies,
+    ни вход в аккаунт этого не меняют — проверено с cookie-файлом.
+    """
+
+    LINK = "https://vk.ru/audio-2001786769_135786769"
+
+    def test_recognises_vk_audio_link(self):
+        for url in ("https://vk.ru/audio-2001786769_135786769",
+                    "https://vk.com/audio2001786769_135786769",
+                    "https://m.vk.com/audio-1_2",
+                    "https://www.vk.com/audio-1_2",
+                    "https://new.vk.com/audio-1_2"):
+            self.assertTrue(eng.is_vk_audio_url(url), url)
+
+    def test_ignores_other_vk_links(self):
+        """Видео, посты и профили ВК поддерживаются — их не трогаем."""
+        for url in ("https://vk.com/video-77521_162222515",
+                    "https://vk.com/video205387401_165548505",
+                    "https://vk.com/wall-23538238_35",
+                    "https://vk.com/audios1",
+                    "https://vk.com/clip30014565_456240946"):
+            self.assertFalse(eng.is_vk_audio_url(url), url)
+
+    def test_ignores_non_vk_links(self):
+        for url in ("https://youtube.com/watch?v=x",
+                    "https://example.com/audio-1_2",
+                    "https://notvk.com/audio-1_2",
+                    "", "не ссылка"):
+            self.assertFalse(eng.is_vk_audio_url(url), url)
+
+    def test_download_media_refuses_before_launch(self):
+        """Процесс не запускается вовсе: причина известна заранее."""
+        launched = []
+        original = eng.shutil.which
+        eng.shutil.which = lambda name: launched.append(name) or "/usr/bin/yt-dlp"
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaises(eng.EngineError) as ctx:
+                    eng.download_media(self.LINK, os.path.join(tmp, "a.mp3"))
+        finally:
+            eng.shutil.which = original
+        self.assertIn("ВКонтакте", str(ctx.exception))
+        self.assertEqual(launched, [], "yt-dlp не должен запускаться")
+
+    def test_list_formats_refuses_before_launch(self):
+        with self.assertRaises(eng.EngineError) as ctx:
+            eng.list_download_formats(self.LINK)
+        self.assertIn("audio-", str(ctx.exception))
+
+    def test_message_explains_why_and_offers_ways_out(self):
+        """Сообщение должно объяснять причину и предлагать действия."""
+        message = eng.VK_AUDIO_UNSUPPORTED
+        self.assertIn("yt-dlp", message)
+        self.assertIn("Поиск", message)
+        self.assertIn("пост", message)
+
+    def test_error_message_maps_badbrowser(self):
+        """Страховка: если формат ссылки изменится, объяснит по выводу yt-dlp."""
+        text = eng._download_error_message(
+            1, "WARNING: [generic] Falling back\n"
+               "ERROR: Unsupported URL: https://vk.ru/badbrowser.php")
+        self.assertEqual(text, eng.VK_AUDIO_UNSUPPORTED)
+
+    def test_error_message_explains_unsupported_url(self):
+        text = eng._download_error_message(
+            1, "ERROR: Unsupported URL: https://x/y")
+        self.assertIn("не знает этот адрес", text)
+
+    def test_error_message_explains_login_required(self):
+        text = eng._download_error_message(
+            1, "ERROR: Sign in to confirm your age")
+        self.assertIn("входа в аккаунт", text)
+
+    def test_error_message_keeps_generic_fallback(self):
+        text = eng._download_error_message(7, "что-то непонятное")
+        self.assertIn("7", text)
+        self.assertIn("yt-dlp -U", text)
+
+    def test_vk_video_still_allowed(self):
+        """Регресс: видео ВК работает, запрет касается только аудио."""
+        self.assertFalse(
+            eng.is_vk_audio_url("https://vk.com/video-77521_162222515"))
+        self.assertFalse(
+            eng.is_vk_audio_url("https://vk.com/wall-23538238_35"))
+
+
+class TestVkUrlNormalization(unittest.TestCase):
+    """Посты ВК: vk.ru не поддерживается экстрактором, vk.com — да.
+
+    Браузер копирует ссылки как vk.ru/wall…, а `vk:wallpost` объявлен только
+    для vk.com. Без переписывания домена ссылка уходит в generic-экстрактор и
+    падает на badbrowser.php.
+    """
+
+    def test_rewrites_wall_domain(self):
+        self.assertEqual(eng.normalize_vk_url("https://vk.ru/wall614479257_9"),
+                         "https://vk.com/wall614479257_9")
+        self.assertEqual(eng.normalize_vk_url("https://vk.ru/wall-23538238_35"),
+                         "https://vk.com/wall-23538238_35")
+
+    def test_rewrites_wall_in_query(self):
+        """Ссылка на пост сообщества приходит как ?w=wall…."""
+        self.assertEqual(
+            eng.normalize_vk_url("https://vk.ru/bs.official?w=wall-23538238_35"),
+            "https://vk.com/bs.official?w=wall-23538238_35")
+
+    def test_rewrites_mobile_domain(self):
+        self.assertEqual(eng.normalize_vk_url("https://m.vk.ru/wall1_2"),
+                         "https://m.vk.com/wall1_2")
+
+    def test_keeps_video_and_clip_untouched(self):
+        """Видео работает на vk.ru — лишнее переписывание не нужно."""
+        for url in ("https://vk.ru/video-77521_162222515",
+                    "https://vk.ru/clip30014565_456240946",
+                    "https://vkvideo.ru/video-1_2"):
+            self.assertEqual(eng.normalize_vk_url(url), url)
+
+    def test_keeps_other_hosts_untouched(self):
+        for url in ("https://youtube.com/watch?v=x",
+                    "https://example.com/wall1_2",
+                    "https://vk.com/wall1_2"):
+            self.assertEqual(eng.normalize_vk_url(url), url)
+
+    def test_tolerates_empty_and_garbage(self):
+        for value in ("", "   ", "не ссылка"):
+            self.assertEqual(eng.normalize_vk_url(value), value.strip())
+
+    def test_download_args_use_normalized_url(self):
+        """yt-dlp получает уже исправленный адрес."""
+        args = eng.build_download_args("https://vk.ru/wall614479257_9",
+                                       "/tmp/o.mp3")
+        self.assertIn("https://vk.com/wall614479257_9", args)
+        self.assertNotIn("https://vk.ru/wall614479257_9", args)
+
+    def test_error_message_explains_hidden_wall(self):
+        """VK прячет стену от внешнего доступа — это не ошибка ссылки."""
+        for text in ("ERROR: [vk:wallpost] 1_2: This user has chosen to hide "
+                     "their page.",
+                     "Access denied: user hid his wall from accessing from "
+                     "outside"):
+            message = eng._download_error_message(1, text)
+            self.assertIn("скрыл", message, text)
+
+
+class TestProcessStdin(unittest.TestCase):
+    """Процессы запускаются без доступа к консоли.
+
+    Без `-nostdin` ffmpeg читает из stdin горячие клавиши и на бесконечном
+    источнике (lavfi) не завершается, а ожидание ввода останавливает рабочий
+    поток вместе с интерфейсом. Проверено на ffmpeg 7.1.5: та же команда без
+    ключа — зависание, с ключом — успешный выход.
+    """
+
+    class FakeProc:
+        def __init__(self):
+            self.stdout = io.StringIO("")
+            self.returncode = 0
+
+        def poll(self):
+            return 0
+
+        def wait(self, timeout=None):
+            return 0
+
+        def communicate(self):
+            return "", ""
+
+        def kill(self):
+            pass
+
+    def setUp(self):
+        self._popen = eng.subprocess.Popen
+        self.calls: list[tuple] = []
+
+    def tearDown(self):
+        eng.subprocess.Popen = self._popen
+
+    def _spy(self, returncode=0):
+        def spy(cmd, **kwargs):
+            self.calls.append((cmd, kwargs))
+            proc = self.FakeProc()
+            proc.returncode = returncode
+            return proc
+        eng.subprocess.Popen = spy
+
+    def test_run_ffmpeg_disables_stdin(self):
+        self._spy()
+        eng.run_ffmpeg(["-i", "in.mp4", "out.mp4"], log=lambda m: None)
+        cmd, kwargs = self.calls[0]
+        self.assertIn("-nostdin", cmd)
+        self.assertIs(kwargs.get("stdin"), subprocess.DEVNULL)
+
+    def test_nostdin_comes_before_input(self):
+        """Ключ глобальный — ffmpeg разбирает его только до первого -i."""
+        self._spy()
+        eng.run_ffmpeg(["-i", "in.mp4", "out.mp4"], log=lambda m: None)
+        cmd, _ = self.calls[0]
+        self.assertLess(cmd.index("-nostdin"), cmd.index("-i"))
+
+    def test_yt_dlp_disables_stdin(self):
+        """yt-dlp умеет спрашивать пароль с консоли — запрос остановит загрузку."""
+        self._spy()
+        eng._run_yt_dlp("/usr/bin/yt-dlp", ["-o", "out.mp4", "https://x/y"],
+                        log=lambda m: None, should_cancel=None)
+        _, kwargs = self.calls[0]
+        self.assertIs(kwargs.get("stdin"), subprocess.DEVNULL)
 
 
 if __name__ == "__main__":

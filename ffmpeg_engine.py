@@ -8,6 +8,7 @@ from __future__ import annotations
 import concurrent.futures
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -16,6 +17,7 @@ import urllib.request
 import urllib.error
 from dataclasses import dataclass, field
 from typing import Callable, Iterable, List, Optional, Sequence
+from urllib.parse import urlparse
 
 LogCallback = Callable[[str], None]
 CancelCheck = Callable[[], bool]
@@ -44,29 +46,6 @@ AUDIO_FORMATS: dict[str, str] = {
 # Кодеки без битрейта: качество задаётся только разрядностью/сжатием.
 LOSSLESS_CODECS = {"flac", "pcm_s16le"}
 
-VIDEO_QUALITIES: dict[str, int] = {
-    "Максимальное": 16,
-    "Высокое": 18,
-    "Среднее": 23,
-    "Низкое": 28,
-}
-
-AUDIO_QUALITIES: dict[str, str] = {
-    "Максимальное": "320k",
-    "Высокое": "192k",
-    "Среднее": "128k",
-    "Низкое": "96k",
-    "Сверх Низкое": "48k",
-}
-
-# Качество по умолчанию: видео — «Высокое» (CRF 18), аудио — «Среднее» (128k).
-DEFAULT_VIDEO_QUALITY = "Высокое"
-DEFAULT_AUDIO_QUALITY = "Среднее"
-
-# Специальный вариант списка качества: дорожку не трогать, переносить как есть.
-# Нужен там, где перекодирование не обязательно (например, шаг «Громкость»).
-COPY_QUALITY = "Без изменений"
-
 # Пустой формат в «Конвертации» = «— не выбран —»: картинку вырезаем,
 # а звук оставляем в контейнере, который диктует расширение результата.
 AUDIO_ONLY_FORMAT = ""
@@ -86,6 +65,106 @@ class EngineError(RuntimeError):
 
 class CancelledError(EngineError):
     """Пользователь прервал обработку."""
+
+
+# --------------------------------------------------------------------------- #
+# Шкалы качества
+# --------------------------------------------------------------------------- #
+
+# Специальные варианты списков качества.
+NO_VIDEO = "Без видео"
+NO_AUDIO = "Без звука"
+# Дорожку не трогать: там, где её не меняет ни один фильтр, это побайтовое
+# копирование, а там, где фильтр обязателен, — перекодирование с битрейтом
+# исходника (см. `Streams`).
+COPY_QUALITY = "Без изменений"
+
+
+class StreamQuality:
+    """Базовый класс шкалы качества одной дорожки.
+
+    Наследники отличаются только шкалой значений и набором спец-пунктов, поэтому
+    любой инструмент (GUI сегодня, TUI в задаче 5) берёт список из одного места и
+    варианты «Качества видео» перестают расходиться по инструментам.
+
+    Видео и звук — два независимых класса: шкалы у них физически разные
+    (CRF против битрейта), поэтому их длины не обязаны совпадать.
+    """
+
+    scale: dict = {}
+    special: tuple = ()
+    default: str = ""
+    kind = ""
+
+    @classmethod
+    def choices(cls) -> list:
+        """Полный список для выпадающего меню: спец-пункты, затем шкала."""
+        return [*cls.special, *cls.scale]
+
+    @classmethod
+    def is_special(cls, label: Optional[str]) -> bool:
+        return label in cls.special
+
+    @classmethod
+    def lookup(cls, label: Optional[str], fallback):
+        """Значение шкалы; неизвестная метка не должна молча становиться дефолтом."""
+        if label in cls.scale:
+            return cls.scale[label]
+        if label is None or label == "":
+            return fallback
+        raise EngineError(
+            f"Неизвестное качество{cls.kind}: {label!r}. "
+            f"Доступные варианты: {', '.join(cls.choices())}")
+
+
+class VideoQuality(StreamQuality):
+    """Качество видео: шкала CRF плюс режимы «Без видео» и «Без изменений»."""
+
+    scale = {"Максимальное": 16, "Высокое": 18, "Среднее": 23, "Низкое": 28}
+    special = (NO_VIDEO, COPY_QUALITY)
+    default = "Высокое"
+    kind = " видео"
+
+    @classmethod
+    def crf(cls, label: Optional[str], fallback) -> int:
+        return cls.lookup(label, fallback)
+
+
+class AudioQuality(StreamQuality):
+    """Качество звука: шкала битрейтов плюс «Без звука» и «Без изменений»."""
+
+    scale = {"Максимальное": "320k", "Высокое": "192k", "Среднее": "128k",
+             "Низкое": "96k", "Сверх Низкое": "48k"}
+    special = (NO_AUDIO, COPY_QUALITY)
+    default = "Среднее"
+    kind = " звука"
+
+    @classmethod
+    def bitrate(cls, label: Optional[str], fallback) -> str:
+        return cls.lookup(label, fallback)
+
+
+class VolumeVideoQuality(VideoQuality):
+    """Видео в режиме «Громкость»: картинка фильтром не трогается.
+
+    Поэтому «Без видео» здесь не нужен (менять нечего, а генерировать чёрный
+    экран при работе со звуком бессмысленно), а «Без изменений» — значение по
+    умолчанию: шаг остаётся быстрым побайтовым копированием картинки.
+    """
+
+    special = (COPY_QUALITY,)
+    default = COPY_QUALITY
+
+
+# Обратная совместимость: на эти словари ссылаются сборщики аргументов, тесты и
+# старые вызовы. Метки не переименовываем — они встречаются в сохранённых
+# сборках (deb 1.4.0, docker-образы).
+VIDEO_QUALITIES: dict[str, int] = VideoQuality.scale
+AUDIO_QUALITIES: dict[str, str] = AudioQuality.scale
+
+# Качество по умолчанию: видео — «Высокое» (CRF 18), аудио — «Среднее» (128k).
+DEFAULT_VIDEO_QUALITY = VideoQuality.default
+DEFAULT_AUDIO_QUALITY = AudioQuality.default
 
 
 # --------------------------------------------------------------------------- #
@@ -145,7 +224,7 @@ class VolumeStep:
     value: str
     # Громкость не требует трогать картинку, поэтому видео по умолчанию
     # переносится без перекодирования — шаг остаётся быстрым.
-    video_quality: str = COPY_QUALITY
+    video_quality: str = VolumeVideoQuality.default
     audio_quality: str = DEFAULT_AUDIO_QUALITY
 
     label = "Громкость"
@@ -202,6 +281,69 @@ DOWNLOAD_UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
 # Специальный пункт списка вариантов: не выбирать конкретный поток, а дать
 # yt-dlp взять лучшее видео+звук сам.
 DOWNLOAD_BEST = "Лучшее доступное"
+
+# Отдельные аудиозаписи ВК yt-dlp не умеет: экстрактора для ссылок /audio-… нет
+# ни в одной версии, а сама страница без авторизации отдаёт только
+# badbrowser.php. Проверять это лучше до запуска, иначе пользователь получает
+# невнятное «код 1» вместо причины.
+_VK_AUDIO_HOSTS = ("vk.com", "vk.ru", "m.vk.com", "new.vk.com")
+_VK_AUDIO_PATH = re.compile(r"/audio-?\d+_\d+")
+
+VK_AUDIO_UNSUPPORTED = (
+    "Аудиозаписи ВКонтакте скачать нельзя: yt-dlp не поддерживает ссылки вида "
+    "/audio-…, а сама страница без входа в аккаунт отдаёт только заглушку "
+    "badbrowser.php.\n\n"
+    "Что можно сделать:\n"
+    "• скачать трек в браузере (или приложении ВК) и выбрать готовый файл "
+    "кнопкой «Поиск…»;\n"
+    "• если трек выложен в посте на стене или в видео ВК — используйте ссылку "
+    "на пост или видео, они поддерживаются;\n"
+    "• для своего аккаунта можно скачать аудио сторонними средствами, FFMW "
+    "дальше работает с уже готовым файлом.")
+
+
+def is_vk_audio_url(url: str) -> bool:
+    """Ссылка на отдельную аудиозапись ВК — то, что yt-dlp не умеет."""
+    try:
+        parsed = urlparse(url.strip())
+    except ValueError:
+        return False
+    host = (parsed.netloc or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    if host not in _VK_AUDIO_HOSTS:
+        return False
+    return bool(_VK_AUDIO_PATH.search(parsed.path or ""))
+
+
+def _raise_if_vk_audio(url: str) -> None:
+    if is_vk_audio_url(url):
+        raise EngineError(VK_AUDIO_UNSUPPORTED)
+
+
+def normalize_vk_url(url: str) -> str:
+    """Приводит ссылку на пост ВК к домену, который понимает yt-dlp.
+
+    Экстрактор `vk:wallpost` объявлен только для `vk.com`, поэтому ссылка
+    `vk.ru/wall…` (именно такие копирует браузер) уходит в общий `generic`
+    и падает на `badbrowser.php`. Видео работает на обоих доменах, а посты —
+    только на vk.com, поэтому чиним именно этот случай.
+    """
+    text = (url or "").strip()
+    try:
+        parsed = urlparse(text)
+    except ValueError:
+        return text
+    host = (parsed.netloc or "").lower()
+    if host not in ("vk.ru", "www.vk.ru", "m.vk.ru"):
+        return text
+    path = parsed.path or ""
+    # `?w=wall…` — ссылка на пост со стены сообщества.
+    query = parsed.query or ""
+    if not (path.startswith("/wall") or "w=wall" in query):
+        return text
+    new_host = "vk.com" if host == "vk.ru" else host.replace("vk.ru", "vk.com")
+    return parsed._replace(netloc=new_host).geturl()
 
 # Расширения контейнеров, которые FFMW понимает как видео.
 _NATIVE_VIDEO_EXTS = set(VIDEO_FORMATS)
@@ -399,6 +541,8 @@ def build_download_args(url: str, output_path: str,
     """
     if not url.strip():
         raise EngineError("Укажите ссылку для загрузки")
+    _raise_if_vk_audio(url)
+    url = normalize_vk_url(url)
 
     args = ["--no-playlist", "--newline"]
     spec = (format_spec or "").strip() or "bestvideo+bestaudio/best"
@@ -427,6 +571,8 @@ def list_download_formats(
     log = log or (lambda _msg: None)
     if not url.strip():
         raise EngineError("Укажите ссылку для загрузки")
+    _raise_if_vk_audio(url)
+    url = normalize_vk_url(url)
 
     yt_dlp_path = shutil.which("yt-dlp")
     if yt_dlp_path is None:
@@ -437,8 +583,8 @@ def list_download_formats(
     cmd = [yt_dlp_path, "--no-playlist", "-J", url]
     log("$ " + " ".join(_quote(part) for part in cmd))
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True,
-                              timeout=60)
+        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=60)
     except OSError as exc:
         raise EngineError(f"Не удалось запустить yt-dlp: {exc}") from exc
     except subprocess.TimeoutExpired as exc:
@@ -447,9 +593,8 @@ def list_download_formats(
     if should_cancel and should_cancel():
         raise CancelledError("Получение списка вариантов прервано")
     if proc.returncode != 0:
-        raise EngineError(
-            f"yt-dlp не смог прочитать ссылку (код {proc.returncode}). "
-            "Проверьте адрес или обновите yt-dlp командой 'yt-dlp -U'.")
+        raise EngineError(_download_error_message(
+            proc.returncode, proc.stderr or ""))
     try:
         info = json.loads(proc.stdout or "{}")
     except json.JSONDecodeError as exc:
@@ -481,6 +626,7 @@ def download_media(
     log = log or (lambda _msg: None)
     out_dir = os.path.dirname(os.path.abspath(output_path))
     os.makedirs(out_dir, exist_ok=True)
+    _raise_if_vk_audio(url)
 
     yt_dlp_path = shutil.which("yt-dlp")
     if yt_dlp_path is None:
@@ -495,18 +641,50 @@ def download_media(
     return downloaded
 
 
+def _download_error_message(returncode: int, output: str) -> str:
+    """Переводит вывод yt-dlp в понятную причину, а не в «код 1».
+
+    Часть отказов не лечится ни обновлением yt-dlp, ни проверкой ссылки,
+    поэтому общий текст «проверьте адрес» вводит в заблуждение.
+    """
+    text = output or ""
+    if "badbrowser.php" in text or re.search(r"vk\.[a-z]+/audio", text):
+        return VK_AUDIO_UNSUPPORTED
+    if "hid his wall" in text or "hide their page" in text:
+        return ("Автор скрыл эту страницу от просмотра без входа в аккаунт — "
+                "скачать пост с аудио нельзя. Скачайте треки в браузере под "
+                "своим аккаунтом и выберите готовые файлы кнопкой «Поиск…».")
+    if "Unsupported URL" in text:
+        return ("yt-dlp не знает этот адрес. Поддерживаются видео YouTube, VK "
+                "Video и ещё ~1800 сайтов; прямые ссылки на медиафайлы тоже "
+                "подходят. Проверьте, что ссылка ведёт на страницу с файлом, "
+                "а не на профиль или список.")
+    if "Sign in to confirm" in text or "login required" in text.lower():
+        return ("Сайт требует входа в аккаунт. yt-dlp не может авторизоваться "
+                "в FFMW — скачайте файл в браузере и выберите его кнопкой "
+                "«Поиск…».")
+    if "is not a valid URL" in text:
+        return "Это не похоже на ссылку. Скопируйте адрес из строки браузера."
+    return (f"yt-dlp завершился с кодом {returncode}. Проверьте ссылку и "
+            f"попробуйте обновить yt-dlp командой 'yt-dlp -U'.")
+
+
 def _run_yt_dlp(yt_dlp_path: str, args: List[str], log: LogCallback,
                should_cancel: Optional[CancelCheck]) -> None:
     """Запускает yt-dlp, пишет в журнал прогресс и реагирует на отмену."""
     cmd = [yt_dlp_path, *args]
     log("$ " + " ".join(_quote(part) for part in cmd))
     try:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+        # stdin закрыт: yt-dlp умеет запрашивать логин/пароль с консоли, и
+        # такой запрос остановил бы загрузку без какого-либо сообщения в журнал.
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True)
     except OSError as exc:
         raise EngineError(f"Не удалось запустить yt-dlp: {exc}") from exc
 
     assert proc.stdout is not None
+    tail: List[str] = []
     try:
         for line in proc.stdout:
             if should_cancel and should_cancel():
@@ -516,14 +694,17 @@ def _run_yt_dlp(yt_dlp_path: str, args: List[str], log: LogCallback,
             line = line.strip()
             if line:
                 log(line)
+                # Последние строки нужны, чтобы объяснить отказ словами
+                # пользователя, а не кодом возврата.
+                tail.append(line)
+                if len(tail) > 40:
+                    del tail[0]
     finally:
         proc.stdout.close()
     returncode = proc.wait()
 
     if returncode != 0:
-        raise EngineError(
-            f"yt-dlp завершился с кодом {returncode}. Проверьте ссылку и "
-            f"попробуйте обновить yt-dlp командой 'yt-dlp -U'.")
+        raise EngineError(_download_error_message(returncode, "\n".join(tail)))
 
 
 def _resolve_downloaded(output_path: str, fmt: str) -> str:
@@ -669,14 +850,91 @@ def run_download_row(row: DownloadRow,
 
 
 def audio_bitrate(quality: Optional[str]) -> str:
-    """Битрейт по названию качества; неизвестное имя → среднее."""
-    return AUDIO_QUALITIES.get(quality or "", AUDIO_QUALITIES[DEFAULT_AUDIO_QUALITY])
+    """Битрейт по названию качества звука.
+
+    Раньше неизвестное имя молча превращалось в средний битрейт, и опечатка
+    давала неверный файл без единого сообщения. Теперь это ошибка: спец-пункты
+    («Без изменений», «Без звука») обрабатываются до вызова, а не здесь.
+    """
+    return AudioQuality.bitrate(quality, AUDIO_QUALITIES[DEFAULT_AUDIO_QUALITY])
 
 
 def step_qualities(step: object) -> tuple:
     """Пара (видеокачество, аудиокачество) шага; у старых шагов — дефолты."""
     return (getattr(step, "video_quality", DEFAULT_VIDEO_QUALITY),
             getattr(step, "audio_quality", DEFAULT_AUDIO_QUALITY))
+
+
+def keeps_video(streams: Streams, quality: Optional[str]) -> bool:
+    """Останется ли видеодорожка на выходе шага."""
+    return streams.has_video and quality != NO_VIDEO
+
+
+def keeps_audio(streams: Streams, quality: Optional[str]) -> bool:
+    """Останется ли аудиодорожка на выходе шага."""
+    return streams.has_audio and quality != NO_AUDIO
+
+
+def ensure_not_empty(streams: Streams, video_quality: Optional[str],
+                     audio_quality: Optional[str]) -> None:
+    """Файл без обеих дорожек — заведомо испорченный результат."""
+    if keeps_video(streams, video_quality) or keeps_audio(streams, audio_quality):
+        return
+    raise EngineError(
+        "В файле не останется ни одной дорожки — снимите «Без видео» "
+        "или «Без звука»")
+
+
+# Размер генерируемого чёрного экрана: минимальный, который ещё принимают
+# бытовые плееры. Оба измерения чётные — требование x264/vp9 к yuv420p.
+BLACK_VIDEO_SOURCE = "color=c=black:s=64x36:r=10"
+# У чёрного кадра нет деталей, поэтому низкое качество неразличимо на глаз,
+# зато даёт самый маленький файл.
+BLACK_VIDEO_QUALITY = "Низкое"
+
+
+def black_video_inputs(source: str) -> tuple:
+    """Входы команды, где вход 0 — генерируемый чёрный экран, а файл — вход 1.
+
+    Возвращает аргументы входов и индекс реального файла: все `-map` обязаны
+    строиться от него, иначе дорожки возьмутся не из того источника.
+    """
+    return (["-f", "lavfi", "-i", BLACK_VIDEO_SOURCE, "-i", source], 1)
+
+
+def black_video_maps(source_index: int) -> List[str]:
+    """Звук — из файла, картинка — из генератора."""
+    return ["-map", f"{source_index}:a:0", "-map", "0:v:0"]
+
+
+def black_video_limit(duration: float) -> List[str]:
+    """Точная длительность результата.
+
+    Одного `-shortest` мало: при низком fps генератора (10 кадров/с) муксер
+    успевает дописать лишние кадры, и файл выходит длиннее звука (проверено:
+    5.7 с вместо 4.0). Поэтому длительность задаётся явно, а `-shortest`
+    остаётся страховкой на случай, когда её определить не удалось.
+    """
+    if duration > 0:
+        return ["-shortest", "-t", f"{duration:.3f}"]
+    return ["-shortest"]
+
+
+def check_black_video(streams: Streams, target_ext: str) -> None:
+    """«Без видео» возможен только там, где есть что заменить и куда писать."""
+    if not streams.has_video:
+        raise EngineError(
+            "В файле нет видеодорожки — заменять чёрным экраном нечего")
+    if not streams.has_audio:
+        # Без звука чёрный экран бесконечен: -shortest нечего ограничивать,
+        # и ffmpeg не завершится.
+        raise EngineError(
+            "«Без видео» требует аудиодорожки: иначе длительность результата "
+            "не определена")
+    if target_ext in AUDIO_FORMATS:
+        raise EngineError(
+            "В аудиоформат нельзя добавить видеодорожку — выберите "
+            "видео-контейнер (mp4, mkv, webm) или снимите «Без видео»")
 
 
 # --------------------------------------------------------------------------- #
@@ -797,42 +1055,73 @@ def audio_codec_for(ext: str) -> str:
 
 
 def video_encode_args(ext: str, quality: Optional[str] = None,
-                      preset: str = "veryfast") -> List[str]:
+                      preset: str = "veryfast",
+                      source_bitrate: int = 0) -> List[str]:
     """Кодек видео под контейнер: x264 в mp4/mkv, vp9 в webm, mpeg4 в avi.
 
-    «Без изменений» означает «не навязывать качество»: кодек по контейнеру
-    берётся всегда (иначе он может не подойти расширению), а вот CRF/q:v
-    добавляется только при явном выборе качества.
+    «Без изменений» здесь означает «качество как у исходника»: CRF исходного
+    файла прочитать нельзя (это параметр кодирования, а не свойство потока),
+    поэтому задаём его битрейт. Неизвестный битрейт — ошибка, а не тихий CRF
+    по умолчанию: иначе пользователь получит другой файл, чем ожидал.
     """
     codec = video_codec_for(ext)
     args = ["-c:v", codec]
     if quality == COPY_QUALITY:
-        return args
+        if source_bitrate <= 0:
+            raise EngineError(
+                "Не удалось определить битрейт видео исходного файла — "
+                "выберите качество явно")
+        return args + ["-b:v", str(int(source_bitrate))]
     if codec == "libx264":
         args += ["-preset", preset]
         if quality:
-            args += ["-crf", str(VIDEO_QUALITIES.get(quality, 23))]
+            args += ["-crf", str(VideoQuality.crf(quality, 23))]
     elif codec == "libvpx-vp9":
         # у vp9 качество задаётся CRF, но целевой битрейт должен быть нулевым
-        args += ["-crf", str(VIDEO_QUALITIES.get(quality, 32)), "-b:v", "0"]
+        args += ["-crf", str(VideoQuality.crf(quality, 32)), "-b:v", "0"]
     elif quality:
-        args += ["-q:v", str(VIDEO_QUALITIES.get(quality, 23))]
+        args += ["-q:v", str(VideoQuality.crf(quality, 23))]
     return args
 
 
-def video_copy_or_encode_args(ext: str, quality: Optional[str]) -> List[str]:
+def video_copy_or_encode_args(ext: str, quality: Optional[str],
+                              source_bitrate: int = 0) -> List[str]:
     """Для шагов, где перекодирование видео необязательно (громкость):
-    «Без изменений» → поток копируется байт-в-байт, иначе — кодируется."""
+    «Без изменений» → поток копируется байт-в-байт, иначе — кодируется.
+
+    Копирование здесь возможно потому, что фильтр шага видео не трогает:
+    это самый точный способ «оставить как было».
+    """
     if quality == COPY_QUALITY:
         return ["-c:v", "copy"]
-    return video_encode_args(ext, quality)
+    return video_encode_args(ext, quality, source_bitrate=source_bitrate)
 
 
-def audio_encode_args(ext: str, bitrate: Optional[str] = None) -> List[str]:
-    """Кодек аудио под контейнер; для flac/wav битрейт не задаётся."""
+def audio_encode_args(ext: str, bitrate: Optional[str] = None,
+                      quality: Optional[str] = None,
+                      source_bitrate: int = 0) -> List[str]:
+    """Кодек аудио под контейнер; для flac/wav битрейт не задаётся.
+
+    `bitrate` — готовое значение шкалы, `quality` — метка списка. Метку
+    передают там, где возможен «Без изменений»: тогда битрейт берётся у
+    исходника (фильтр шага перекодирует звук, поэтому copy невозможен).
+    """
     codec = audio_codec_for(ext)
     args = ["-c:a", codec]
-    if bitrate and codec not in LOSSLESS_CODECS:
+    if codec in LOSSLESS_CODECS:
+        # У flac/wav битрейта нет: качество задаётся самим кодеком.
+        return args
+    if quality == COPY_QUALITY:
+        if source_bitrate <= 0:
+            raise EngineError(
+                "Не удалось определить битрейт звука исходного файла — "
+                "выберите качество явно")
+        return args + ["-b:a", str(int(source_bitrate))]
+    if bitrate is None and quality:
+        # Неизвестная метка здесь обязана стать ошибкой, а не тихим 128k.
+        bitrate = AudioQuality.bitrate(quality,
+                                       AUDIO_QUALITIES[DEFAULT_AUDIO_QUALITY])
+    if bitrate:
         args += ["-b:a", bitrate]
     return args
 
@@ -846,6 +1135,18 @@ def audio_encode_args(ext: str, bitrate: Optional[str] = None) -> List[str]:
 class Streams:
     has_video: bool = False
     has_audio: bool = False
+    # Геометрия и битрейты нужны режиму «Без видео» (генерируемый поток должен
+    # совпасть по кадрам с исходником) и «Без изменений» (перекодировать надо
+    # в тот же битрейт). Ноль означает «определить не удалось» — это не ошибка
+    # прощупывания, а сигнал вызывающему коду.
+    width: int = 0
+    height: int = 0
+    fps: float = 0.0
+    video_bitrate: int = 0
+    audio_bitrate: int = 0
+    # Длительность нужна «Без видео»: у генератора её нет, а -shortest
+    # на низком fps обрезает неточно (проверено: 5.7 с вместо 4.0).
+    duration: float = 0.0
 
     def describe(self) -> str:
         kinds = []
@@ -856,11 +1157,40 @@ class Streams:
         return " + ".join(kinds) if kinds else "без потоков"
 
 
+def _parse_rate(value: Optional[str]) -> float:
+    """`r_frame_rate` приходит дробью «30/1» (и «0/0» у звука)."""
+    text = (value or "").strip()
+    if not text:
+        return 0.0
+    if "/" in text:
+        num, _, den = text.partition("/")
+        try:
+            numerator, denominator = float(num), float(den)
+        except ValueError:
+            return 0.0
+        if denominator == 0:
+            return 0.0
+        return numerator / denominator
+    try:
+        return float(text)
+    except ValueError:
+        return 0.0
+
+
+def _parse_int(value: object) -> int:
+    try:
+        return int(float(str(value)))
+    except (TypeError, ValueError):
+        return 0
+
+
 def probe_streams(path: str) -> Streams:
     if not os.path.isfile(path):
         raise EngineError(f"Файл не найден: {path}")
-    cmd = [FFPROBE, "-v", "error", "-show_entries", "stream=codec_type",
-           "-of", "default=noprint_wrappers=1:nokey=1", path]
+    cmd = [FFPROBE, "-v", "error", "-show_entries",
+           "stream=codec_type,width,height,r_frame_rate,bit_rate:"
+           "format=duration",
+           "-of", "json", path]
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.SubprocessError) as exc:
@@ -868,8 +1198,34 @@ def probe_streams(path: str) -> Streams:
     if result.returncode != 0:
         raise EngineError(f"Не удалось прочитать файл {os.path.basename(path)}: "
                           f"{result.stderr.strip() or 'ffprobe вернул ошибку'}")
-    out = result.stdout.lower()
-    return Streams(has_video="video" in out, has_audio="audio" in out)
+    try:
+        payload = json.loads(result.stdout or "{}")
+    except json.JSONDecodeError as exc:
+        raise EngineError("Не удалось разобрать ответ ffprobe") from exc
+
+    streams = Streams()
+    for item in payload.get("streams") or []:
+        kind = str(item.get("codec_type") or "")
+        if kind == "video":
+            streams.has_video = True
+            # У контейнеров с обложкой (mp3 + картинка) поток «видео» есть,
+            # но размер у него один кадр; такие данные просто игнорируем,
+            # если разумных значений нет.
+            streams.width = streams.width or _parse_int(item.get("width"))
+            streams.height = streams.height or _parse_int(item.get("height"))
+            streams.fps = streams.fps or _parse_rate(item.get("r_frame_rate"))
+            streams.video_bitrate = (streams.video_bitrate
+                                     or _parse_int(item.get("bit_rate")))
+        elif kind == "audio":
+            streams.has_audio = True
+            streams.audio_bitrate = (streams.audio_bitrate
+                                     or _parse_int(item.get("bit_rate")))
+    try:
+        streams.duration = float((payload.get("format") or {})
+                                 .get("duration") or 0.0)
+    except (TypeError, ValueError):
+        streams.duration = 0.0
+    return streams
 
 
 # --------------------------------------------------------------------------- #
@@ -896,17 +1252,42 @@ def build_convert_args(source: str, target: str, step: ConvertStep,
         if not streams.has_video:
             raise EngineError(
                 f"В файле нет видеопотока, конвертировать в {fmt.upper()} нельзя")
-        args += video_encode_args(ext, step.video_quality)
-        if streams.has_audio:
-            args += audio_encode_args(ext, audio_bitrate(step.audio_quality))
+        ensure_not_empty(streams, step.video_quality, step.audio_quality)
+        if step.video_quality == NO_VIDEO:
+            check_black_video(streams, ext)
+            args, index = black_video_inputs(source)
+            args += black_video_maps(index)
+            args += black_video_limit(streams.duration)
+            args += video_encode_args(ext, BLACK_VIDEO_QUALITY)
+            args += ["-pix_fmt", "yuv420p"]
+            args += audio_encode_args(ext, quality=step.audio_quality,
+                                      source_bitrate=streams.audio_bitrate)
+            args.append(target)
+            return args
+        args += video_encode_args(ext, step.video_quality,
+                                  source_bitrate=streams.video_bitrate)
+        if keeps_audio(streams, step.audio_quality):
+            args += audio_encode_args(ext, quality=step.audio_quality,
+                                      source_bitrate=streams.audio_bitrate)
         else:
             args += ["-an"]
     else:
         if not streams.has_audio:
             raise EngineError(
                 "В файле нет аудиопотока — оставить только звук не получится")
+        if step.audio_quality == NO_AUDIO:
+            raise EngineError(
+                "Выбрано «Без звука», а формат результата — только звук: "
+                "в файле не останется ни одной дорожки")
+        if step.video_quality == NO_VIDEO:
+            # Аудиоформат видеодорожку не вмещает, поэтому «чёрный экран»
+            # здесь невыполним — лучше сказать прямо, чем молча его выкинуть.
+            raise EngineError(
+                "«Без видео» подразумевает видеоконтейнер, а выбран "
+                f"{ext.upper()} — это только звук. Выберите mp4, mkv или webm.")
         args += ["-vn"]
-        args += audio_encode_args(ext, audio_bitrate(step.audio_quality))
+        args += audio_encode_args(ext, quality=step.audio_quality,
+                                  source_bitrate=streams.audio_bitrate)
     args.append(target)
     return args
 
@@ -916,18 +1297,49 @@ def build_trim_args(source: str, target: str, step: TrimStep,
     if step.end <= step.start:
         raise EngineError("Конец фрагмента должен быть больше начала")
     duration = step.end - step.start
+    if step.video_quality == NO_VIDEO and streams.has_video:
+        if not step.reencode:
+            raise EngineError(
+                "«Без видео» требует перекодирования — включите его для обрезки")
+        check_black_video(streams, container_ext(target))
+        # Генератор идёт первым входом, поэтому -ss применяется к файлу,
+        # а -t как выходная опция ограничивает бесконечный чёрный поток.
+        args = ["-y", "-f", "lavfi", "-i", BLACK_VIDEO_SOURCE,
+                "-ss", f"{step.start:.3f}", "-i", source]
+        args += black_video_maps(1)
+        args += black_video_limit(duration)
+        args += video_encode_args(container_ext(target), BLACK_VIDEO_QUALITY)
+        args += ["-pix_fmt", "yuv420p"]
+        args += audio_encode_args(container_ext(target),
+                                  quality=step.audio_quality,
+                                  source_bitrate=streams.audio_bitrate)
+        args.append(target)
+        return args
     args = ["-y", "-ss", f"{step.start:.3f}", "-i", source,
             "-t", f"{duration:.3f}"]
     if step.reencode:
         # Кодек обязан соответствовать контейнеру цели: x264 в mp3/ogg/webm
         # невозможен, поэтому берём кодеки по расширению результата.
+        ensure_not_empty(streams, step.video_quality, step.audio_quality)
         ext = container_ext(target)
-        if streams.has_video:
-            args += video_encode_args(ext, step.video_quality)
-        if streams.has_audio:
-            args += audio_encode_args(ext, audio_bitrate(step.audio_quality))
+        if keeps_video(streams, step.video_quality):
+            args += video_encode_args(ext, step.video_quality,
+                                      source_bitrate=streams.video_bitrate)
+        if keeps_audio(streams, step.audio_quality):
+            args += audio_encode_args(ext, quality=step.audio_quality,
+                                      source_bitrate=streams.audio_bitrate)
+        elif streams.has_audio:
+            args += ["-an"]
     else:
+        # Быстрая обрезка копирует потоки байт-в-байт, поэтому «Без видео»
+        # здесь невозможен (нужен новый поток), а «Без звука» — это -an.
+        if step.video_quality == NO_VIDEO and streams.has_video:
+            raise EngineError(
+                "«Без видео» требует перекодирования — снимите галочку "
+                "быстрой обрезки без перекодирования")
         args += ["-c", "copy"]
+        if step.audio_quality == NO_AUDIO and streams.has_audio:
+            args += ["-an"]
     args.append(target)
     return args
 
@@ -936,14 +1348,33 @@ def build_volume_args(source: str, target: str, step: VolumeStep,
                       streams: Streams) -> List[str]:
     if not streams.has_audio:
         raise EngineError("В файле нет аудиопотока — менять громкость нечего")
+    if step.audio_quality == NO_AUDIO:
+        raise EngineError(
+            "Выбрано «Без звука», но громкость меняет именно звук — "
+            "снимите этот вариант")
     vol = normalize_volume(step.value)
     ext = container_ext(target)
-    # Фильтр громкости всегда перекодирует звук, поэтому битрейт управляемый.
+    # Фильтр громкости всегда перекодирует звук, поэтому copy невозможен:
+    # «Без изменений» здесь означает битрейт исходной дорожки.
+    if step.video_quality == NO_VIDEO and streams.has_video:
+        check_black_video(streams, ext)
+        args, index = black_video_inputs(source)
+        args += ["-af", f"volume={vol}"]
+        args += black_video_maps(index)
+        args += black_video_limit(streams.duration)
+        args += video_encode_args(ext, BLACK_VIDEO_QUALITY)
+        args += ["-pix_fmt", "yuv420p"]
+        args += audio_encode_args(ext, quality=step.audio_quality,
+                                  source_bitrate=streams.audio_bitrate)
+        args.append(target)
+        return args
     args = ["-y", "-i", source, "-af", f"volume={vol}"]
-    args += audio_encode_args(ext, audio_bitrate(step.audio_quality))
-    if streams.has_video:
-        # Картинку по умолчанию не трогаем: quality == «Без изменений» → copy.
-        args += video_copy_or_encode_args(ext, step.video_quality)
+    args += audio_encode_args(ext, quality=step.audio_quality,
+                              source_bitrate=streams.audio_bitrate)
+    if keeps_video(streams, step.video_quality):
+        # Картинку фильтр не трогает, поэтому «Без изменений» → copy.
+        args += video_copy_or_encode_args(ext, step.video_quality,
+                                          streams.video_bitrate)
     args.append(target)
     return args
 
@@ -952,14 +1383,33 @@ def build_speed_args(source: str, target: str, step: SpeedStep,
                      streams: Streams) -> List[str]:
     if not (streams.has_video or streams.has_audio):
         raise EngineError("В файле нет потоков для изменения скорости")
+    ensure_not_empty(streams, step.video_quality, step.audio_quality)
     ext = container_ext(target)
-    args = ["-y", "-i", source]
-    if streams.has_video:
-        args += ["-filter:v", f"setpts=PTS/{step.factor:.6f}"]
-        args += video_encode_args(ext, step.video_quality)
-    if streams.has_audio:
+    if step.video_quality == NO_VIDEO and streams.has_video:
+        check_black_video(streams, ext)
+        # Чёрный кадр статичен, поэтому ускорять в нём нечего: setpts
+        # применяется только к звуку, а -shortest обрежет генератор по нему.
+        args, index = black_video_inputs(source)
         args += ["-filter:a", atempo_chain(step.factor)]
-        args += audio_encode_args(ext, audio_bitrate(step.audio_quality))
+        args += black_video_maps(index)
+        # Звук после atempo короче исходного — иначе чёрный экран растянется.
+        args += black_video_limit(streams.duration / step.factor
+                                  if streams.duration else 0.0)
+        args += video_encode_args(ext, BLACK_VIDEO_QUALITY)
+        args += ["-pix_fmt", "yuv420p"]
+        args += audio_encode_args(ext, quality=step.audio_quality,
+                                  source_bitrate=streams.audio_bitrate)
+        args.append(target)
+        return args
+    args = ["-y", "-i", source]
+    if keeps_video(streams, step.video_quality):
+        args += ["-filter:v", f"setpts=PTS/{step.factor:.6f}"]
+        args += video_encode_args(ext, step.video_quality,
+                                  source_bitrate=streams.video_bitrate)
+    if keeps_audio(streams, step.audio_quality):
+        args += ["-filter:a", atempo_chain(step.factor)]
+        args += audio_encode_args(ext, quality=step.audio_quality,
+                                  source_bitrate=streams.audio_bitrate)
     args.append(target)
     return args
 
@@ -971,9 +1421,15 @@ def build_concat_list(files: Iterable[str], list_path: str) -> None:
             handle.write(f"file '{safe}'\n")
 
 
-def build_concat_copy_args(list_path: str, target: str) -> List[str]:
-    return ["-y", "-f", "concat", "-safe", "0", "-i", list_path,
-            "-c", "copy", target]
+def build_concat_copy_args(list_path: str, target: str,
+                           audio_quality: Optional[str] = None) -> List[str]:
+    args = ["-y", "-f", "concat", "-safe", "0", "-i", list_path,
+            "-c", "copy"]
+    if audio_quality == NO_AUDIO:
+        # Быстрая склейка копирует всё подряд, поэтому дорожку убираем явно.
+        args += ["-an"]
+    args.append(target)
+    return args
 
 
 def build_concat_filter_args(files: Sequence[str], target: str,
@@ -997,18 +1453,34 @@ def build_concat_filter_args(files: Sequence[str], target: str,
             "(только видео или только аудио). Сначала приведите файлы к одному виду.")
 
     ext = container_ext(target)
-    parts = [f"[{index}:{'v' if with_video else 'a'}]" for index in range(total)]
-    sinks = ("[outv][outa]" if with_video and with_audio
-             else "[outv]" if with_video else "[outa]")
-    chains = "".join(parts) + (
-        f"concat=n={total}:v={int(bool(with_video))}:a={int(bool(with_audio))}"
-        + sinks)
+    if video_quality == NO_VIDEO and with_video:
+        raise EngineError(
+            "«Без видео» при склейке пока не поддерживается: чёрный экран "
+            "нужен каждому входу. Уберите вариант или склейте файлы заранее.")
+    keep_audio = with_audio and audio_quality != NO_AUDIO
+    if not with_video and not keep_audio:
+        raise EngineError(
+            "В файле не останется ни одной дорожки — снимите «Без звука»")
+
+    if keep_audio:
+        chains = "".join(f"[{index}:{'v' if with_video else 'a'}]"
+                         for index in range(total))
+        chains += f"concat=n={total}:v={int(bool(with_video))}:a=1"
+        chains += "[outv][outa]" if with_video else "[outa]"
+    else:
+        # Звук убран: фильтру concat звук больше не нужен.
+        chains = "".join(f"[{index}:v]" for index in range(total))
+        chains += f"concat=n={total}:v=1:a=0[outv]"
     args += ["-filter_complex", chains]
+
+    # «Без изменений» опирается на битрейт исходника — у склейки это первый файл.
+    first = streams_by_file[0] if streams_by_file else Streams()
     if with_video:
-        args += ["-map", "[outv]"] + video_encode_args(ext, video_quality)
-    if with_audio:
+        args += ["-map", "[outv]"] + video_encode_args(
+            ext, video_quality, source_bitrate=first.video_bitrate)
+    if keep_audio:
         args += ["-map", "[outa]"] + audio_encode_args(
-            ext, audio_bitrate(audio_quality))
+            ext, quality=audio_quality, source_bitrate=first.audio_bitrate)
     args.append(target)
     return args
 
@@ -1020,10 +1492,17 @@ def build_concat_filter_args(files: Sequence[str], target: str,
 
 def run_ffmpeg(args: Sequence[str], log: LogCallback,
                should_cancel: Optional[CancelCheck] = None) -> None:
-    cmd = [FFMPEG, "-hide_banner", "-loglevel", "error", "-nostats", *args]
+    # `-nostdin` обязателен: без него ffmpeg читает консольные команды из
+    # унаследованного stdin, и на бесконечном источнике (lavfi — так делают
+    # чёрный экран) процесс не завершается, а waiting на ввод вешает рабочий
+    # поток вместе с интерфейсом. stdin=DEVNULL страхует вызовы из окружения,
+    # где ввод уже закрыт или перенаправлен.
+    cmd = [FFMPEG, "-hide_banner", "-nostdin", "-loglevel", "error",
+           "-nostats", *args]
     log("$ " + " ".join(_quote(part) for part in cmd))
     try:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True)
     except OSError as exc:
         raise EngineError(f"Не удалось запустить ffmpeg: {exc}") from exc
@@ -1149,8 +1628,10 @@ def run_concat_with_fallback(source: str, target: str, step: ConcatStep,
         list_path = os.path.join(workdir, "concat.txt")
         build_concat_list(files, list_path)
         try:
-            run_ffmpeg(build_concat_copy_args(list_path, target), log,
-                       should_cancel)
+            run_ffmpeg(build_concat_copy_args(
+                list_path, target,
+                getattr(step, "audio_quality", DEFAULT_AUDIO_QUALITY)), log,
+                should_cancel)
         except CancelledError:
             raise
         except EngineError as exc:

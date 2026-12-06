@@ -521,6 +521,138 @@ class TestGui(unittest.TestCase):
         self.assertIn("yt-dlp", shown[0][1])
         self.assertEqual(str(row.download_btn["text"]), "Скачать")
 
+    def test_all_tools_share_same_video_quality_values(self):
+        """Все инструменты берут список из своего профиля, профиль — из движка."""
+        row = self.ui.rows[0]
+        for tool in app_mod.TOOLS:
+            combo = row.combo_video_quality[tool]
+            profile = row.video_profile[tool]
+            self.assertEqual(list(combo["values"]), list(profile.choices()),
+                             f"{tool}: {list(combo['values'])}")
+
+    def test_four_tools_use_base_video_profile(self):
+        """«Громкость» — единственный инструмент со своим профилем видео."""
+        row = self.ui.rows[0]
+        for tool in app_mod.TOOLS:
+            profile = row.video_profile[tool]
+            expected = (eng.VolumeVideoQuality if tool == "Громкость"
+                        else eng.VideoQuality)
+            self.assertIs(profile, expected, tool)
+
+    def test_all_tools_share_same_audio_quality_values(self):
+        """Все инструменты берут список из AudioQuality.choices()."""
+        row = self.ui.rows[0]
+        expected = list(eng.AudioQuality.choices())
+        for tool in app_mod.TOOLS:
+            combo = row.combo_audio_quality[tool]
+            self.assertEqual(list(combo["values"]), expected,
+                             f"{tool}: {list(combo['values'])}")
+
+    def test_volume_video_values_is_volume_profile(self):
+        """У «Громкости» профиль VolumeVideoQuality (без «Без видео»)."""
+        row = self.ui.rows[0]
+        combo = row.combo_video_quality["Громкость"]
+        self.assertNotIn(eng.NO_VIDEO, list(combo["values"]))
+        self.assertIn(eng.COPY_QUALITY, list(combo["values"]))
+
+    def test_video_values_parameter_removed(self):
+        """video_values больше не существует — единый источник в движке."""
+        import inspect
+        sig = inspect.signature(
+            self.ui.rows[0]._add_quality_controls)
+        self.assertNotIn("video_values", sig.parameters)
+        self.assertNotIn("video_default", sig.parameters)
+
+    # ------------------------------------------- доступность по дорожкам
+    def _make_audio_source(self) -> str:
+        path = os.path.join(self.tmp, "only_audio.mp3")
+        subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                        "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+                        path], check=True, capture_output=True)
+        return path
+
+    def _make_video_only_source(self) -> str:
+        path = os.path.join(self.tmp, "only_video.mp4")
+        subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                        "-f", "lavfi", "-i",
+                        "testsrc=size=160x120:rate=10:duration=1",
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p", path],
+                       check=True, capture_output=True)
+        return path
+
+    def test_video_source_offers_no_video(self):
+        self.ui._inspect_source(self.source)
+        row = self.ui.rows[0]
+        values = list(row.combo_video_quality["Обрезка"]["values"])
+        self.assertIn(eng.NO_VIDEO, values)
+        self.assertIn(eng.NO_AUDIO, list(
+            row.combo_audio_quality["Обрезка"]["values"]))
+
+    def test_audio_source_drops_no_video_option(self):
+        """В аудиофайле видеодорожки нет — «Без видео» бессмыслен."""
+        self.ui._inspect_source(self._make_audio_source())
+        row = self.ui.rows[0]
+        values = list(row.combo_video_quality["Обрезка"]["values"])
+        self.assertNotIn(eng.NO_VIDEO, values)
+        self.assertEqual(str(row.combo_video_quality["Обрезка"]["state"]),
+                         "disabled")
+
+    def test_audio_source_keeps_quality_list_usable(self):
+        """Список выключен, но значения в нём остаются корректными."""
+        self.ui._inspect_source(self._make_audio_source())
+        row = self.ui.rows[0]
+        values = list(row.combo_audio_quality["Обрезка"]["values"])
+        self.assertIn(eng.COPY_QUALITY, values)
+
+    def test_video_only_source_drops_no_audio_option(self):
+        self.ui._inspect_source(self._make_video_only_source())
+        row = self.ui.rows[0]
+        self.assertNotIn(eng.NO_AUDIO,
+                         list(row.combo_audio_quality["Обрезка"]["values"]))
+        self.assertEqual(str(row.combo_audio_quality["Обрезка"]["state"]),
+                         "disabled")
+
+    def test_volume_controls_disabled_without_audio(self):
+        """Без аудиодорожки менять громкость нечего — гасим поле и пресеты."""
+        self.ui._inspect_source(self._make_video_only_source())
+        row = self.ui.rows[0]
+        self.assertEqual(str(row.volume_entry["state"]), "disabled")
+        for button in row.volume_presets:
+            self.assertEqual(str(button["state"]), "disabled")
+
+    def test_volume_controls_enabled_with_audio(self):
+        self.ui._inspect_source(self.source)
+        row = self.ui.rows[0]
+        self.assertEqual(str(row.volume_entry["state"]), "normal")
+        for button in row.volume_presets:
+            self.assertEqual(str(button["state"]), "normal")
+
+    def test_selected_option_removed_falls_back_to_default(self):
+        """Выбранное значение исчезло из списка — сброс, а не «висящее»."""
+        row = self.ui.rows[0]
+        row.video_quality["Обрезка"].set(eng.NO_VIDEO)
+        self.ui._inspect_source(self._make_audio_source())
+        self.assertIn(row.video_quality["Обрезка"].get(),
+                      list(row.combo_video_quality["Обрезка"]["values"]))
+        self.assertEqual(row.video_quality["Обрезка"].get(),
+                         eng.VideoQuality.default)
+
+    def test_audio_only_choice_drops_no_video_from_values(self):
+        """Режим «убрать видео» — видеодорожки на выходе не будет."""
+        row = self.ui.rows[0]
+        row.var.set("Конвертация")
+        self.ui._inspect_source(self.source)
+        row.fmt.set(app_mod.AUDIO_ONLY_CHOICE)
+        self.root.update()
+        self.assertNotIn(eng.NO_VIDEO,
+                         list(row.combo_video_quality["Конвертация"]["values"]))
+
+    def test_convert_hint_explains_difference(self):
+        """Подсказка обязана различать «убрать» и «заменить чёрным»."""
+        text = app_mod.RowPanel._convert_hint_text()
+        self.assertIn(eng.NO_VIDEO, text)
+        self.assertIn("удалить", text)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
