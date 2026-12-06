@@ -1369,6 +1369,16 @@ class App(ttk.Frame):
             self.record_row.set_recording(False, "")
             self.record_row = None
 
+    def _reset_record_row(self) -> None:
+        """Убирает «Запись звука» из цепочки после удачной записи.
+
+        Иначе строка остаётся выбранной и при нажатии «Преобразовать» запись
+        запустится снова — вместо обработки только что записанного файла.
+        """
+        for row in self.rows:
+            if row.var.get() == "Запись звука":
+                row.var.set(EMPTY_TOOL)
+
     def pick_target(self) -> None:
         steps = self._collect_steps(strict=False)
         ext = eng.output_extension([s for s in steps if s],
@@ -1525,6 +1535,7 @@ class App(ttk.Frame):
                     # хотят обработать дальше.
                     self.source_var.set(message[1])
                     self.info_var.set("запись подставлена как исходный файл")
+                    self._reset_record_row()
                     self._update_run_state()
                 elif kind == "record_cancel":
                     self._finish_record()

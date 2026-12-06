@@ -1587,8 +1587,83 @@ class TestRecordInPipeline(unittest.TestCase):
             shutil.rmtree(workdir, ignore_errors=True)
 
 
+class TestIntermediateBitrate(unittest.TestCase):
+    """«Без изменений» на втором шаге цепочки.
+
+    Промежуточный файл пишется в `.mka`, а у Matroska битрейт потока часто
+    не указан (N/A) — он есть только у контейнера. Без запасного значения
+    второй шаг отказывал с «не удалось определить битрейт».
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="ffmw_mka_")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_matroska_audio_bitrate_falls_back_to_container(self):
+        path = os.path.join(self.tmp, "inner.mka")
+        eng.run_ffmpeg(["-y", "-f", "lavfi", "-i",
+                        "sine=frequency=440:duration=2",
+                        "-c:a", "aac", "-b:a", "192000", path],
+                       lambda _m: None)
+        streams = eng.probe_streams(path)
+        self.assertTrue(streams.has_audio)
+        self.assertFalse(streams.has_video)
+        # Битрейт потока у mka пуст, поэтому берётся из контейнера.
+        self.assertGreater(streams.audio_bitrate, 100000)
+
+    def test_copy_quality_works_on_second_step(self):
+        """Обрезка → конвертация с «Без изменений» проходит без отказа."""
+        source = os.path.join(self.tmp, "src.mp3")
+        eng.run_ffmpeg(["-y", "-f", "lavfi", "-i",
+                        "sine=frequency=440:duration=3",
+                        "-c:a", "libmp3lame", "-b:a", "192000", source],
+                       lambda _m: None)
+        target = os.path.join(self.tmp, "out.mp3")
+        eng.Pipeline(lambda _m: None).run(
+            source,
+            [eng.TrimStep(start=0, end=2,
+                          video_quality=eng.COPY_QUALITY,
+                          audio_quality=eng.COPY_QUALITY),
+             eng.ConvertStep(fmt="mp3",
+                             video_quality=eng.COPY_QUALITY,
+                             audio_quality=eng.COPY_QUALITY)],
+            target)
+        self.assertTrue(os.path.isfile(target))
+        self.assertGreater(eng.probe_streams(target).duration, 1.0)
+
+
+class TestRecordTempFiles(unittest.TestCase):
+    """Временные порции записи не должны раздувать диск."""
+
+    def test_chunks_are_mp3_not_wav(self):
+        """WAV-порции в 8 раз больше: 0.5 с стерео 48 кГц — 96 КБ против 12."""
+        step = eng.RecordStep(mode=eng.RECORD_MODE_MANUAL, max_seconds=0.5)
+        args = eng.build_record_args("/tmp/x.mp3", step, source_name="s")
+        self.assertIn("libmp3lame", args)
+        self.assertNotIn("pcm_s16le", args)
+
+    def test_concat_copies_without_reencoding(self):
+        """Склейка порций идёт копированием: перекодирование портит звук."""
+        chunks = []
+        workdir = tempfile.mkdtemp()
+        try:
+            for i in range(2):
+                path = os.path.join(workdir, f"p{i}.mp3")
+                eng.run_ffmpeg(["-y", "-f", "lavfi", "-i",
+                                "sine=frequency=440:duration=0.5",
+                                "-c:a", "libmp3lame", path], lambda _m: None)
+                chunks.append(path)
+            target = os.path.join(workdir, "joined.mp3")
+            eng._concat_chunks(chunks, target, lambda _m: None)
+            self.assertTrue(os.path.isfile(target))
+            self.assertGreater(eng.probe_streams(target).duration, 0.7)
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+
+
 class TestSilenceWatchdog(unittest.TestCase):
-    """Автостоп по тишине: логика остановки без реального звука."""
 
     def test_measure_max_volume_on_silence(self):
         handle, path = tempfile.mkstemp(suffix=".mp3")

@@ -740,6 +740,26 @@ class TestGui(unittest.TestCase):
         self.ui.stop_recording()
         self.assertIsNone(self.ui.record_row)
 
+    def test_record_row_resets_after_recording(self):
+        """После записи строка освобождается — иначе запись повторится.
+
+        Если оставить «Запись звука» в цепочке, «Преобразовать» запустит
+        запись заново вместо обработки только что записанного файла.
+        """
+        row = self.ui.rows[0]
+        row.var.set("Запись звука")
+        self.ui._reset_record_row()
+        self.assertEqual(row.var.get(), app_mod.EMPTY_TOOL)
+
+    def test_chain_after_recording_has_no_record_step(self):
+        row = self.ui.rows[0]
+        row.var.set("Запись звука")
+        self.ui._reset_record_row()
+        self.ui._add_row()
+        self.ui.rows[1].var.set("Обрезка")
+        steps = self.ui._collect_steps()
+        self.assertEqual([type(s).__name__ for s in steps], ["TrimStep"])
+
     def test_selected_option_removed_falls_back_to_default(self):
         """Выбранное значение исчезло из списка — сброс, а не «висящее»."""
         row = self.ui.rows[0]

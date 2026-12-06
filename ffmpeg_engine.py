@@ -286,6 +286,9 @@ RECORD_SAMPLE_RATE = 48000
 # Ниже этого уровня запись считается тишиной: цифровая тишина даёт около
 # -91 dB, реальный звук — от -40 dB и выше.
 SILENCE_FLOOR_DB = -80.0
+# Сколько ждать первый звук, если предел записи не задан. Без этого ожидание
+# было бы бесконечным: забытая запись крутилась бы до закрытия окна.
+RECORD_WAIT_FOR_SOUND = 300.0
 
 
 @dataclass
@@ -1346,7 +1349,7 @@ def probe_streams(path: str) -> Streams:
         raise EngineError(f"Файл не найден: {path}")
     cmd = [FFPROBE, "-v", "error", "-show_entries",
            "stream=codec_type,width,height,r_frame_rate,bit_rate:"
-           "format=duration",
+           "format=duration,bit_rate",
            "-of", "json", path]
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
@@ -1382,6 +1385,12 @@ def probe_streams(path: str) -> Streams:
                                  .get("duration") or 0.0)
     except (TypeError, ValueError):
         streams.duration = 0.0
+    # У контейнеров вроде Matroska битрейт потока часто не указан, хотя он
+    # есть в контейнере. Без запасного значения «Без изменений» на втором
+    # шаге цепочки отказывал: промежуточный файл приходил с нулём.
+    if not streams.audio_bitrate and streams.has_audio and not streams.has_video:
+        streams.audio_bitrate = _parse_int(
+            (payload.get("format") or {}).get("bit_rate"))
     return streams
 
 
@@ -1778,15 +1787,18 @@ def _record_until_silence(target: str, step: RecordStep, log: LogCallback,
     """Режим тишины: пишем порциями, пока не наступит устойчивая тишина.
 
     Порция короткая (0.5 с), поэтому автостоп срабатывает с точностью до
-    неё, а накопление в памяти не требуется — каждая порция сразу ложится
-    в общий файл через concat.
+    неё. Порции сразу пишутся в mp3 (0.5 с ≈ 12 КБ вместо 96 КБ у WAV),
+    иначе длинная запись занимает диск в восемь раз больше нужного.
     """
     workdir = tempfile.mkdtemp(prefix="ffmw_rec_")
     chunk_seconds = 0.5
     max_seconds = step.max_seconds or 0.0
+    # Ждать первый звук бесконечно нельзя: без предела запись висела бы
+    # вечно, если пользователь забыл включить воспроизведение.
+    wait_limit = max_seconds or RECORD_WAIT_FOR_SOUND
     silent_for = 0.0
     heard_sound = False
-    chunks: List[str] = []
+    parts: List[str] = []
     started = time.monotonic()
     try:
         log("Слушаю системный звук — запись начнётся с первого звука")
@@ -1795,19 +1807,20 @@ def _record_until_silence(target: str, step: RecordStep, log: LogCallback,
                 log("Запись остановлена пользователем")
                 break
             elapsed = time.monotonic() - started
-            if max_seconds and elapsed >= max_seconds:
-                log(f"Достигнут предел записи: {max_seconds:g} с")
+            if elapsed >= wait_limit:
+                log(f"Достигнут предел записи: {wait_limit:g} с")
                 break
-            chunk = os.path.join(workdir, f"part_{len(chunks):04d}.wav")
+            chunk = os.path.join(workdir, f"part_{len(parts):05d}.mp3")
             chunk_step = replace(step, mode=RECORD_MODE_MANUAL,
                                  max_seconds=chunk_seconds)
             try:
-                run_ffmpeg(build_record_args(chunk, chunk_step, source),
-                           log)
+                run_ffmpeg(build_record_args(chunk, chunk_step, source), log)
             except EngineError as exc:
                 raise EngineError(f"Запись прервалась: {exc}") from exc
+            if not os.path.isfile(chunk) or os.path.getsize(chunk) == 0:
+                continue
             level = measure_max_volume(chunk)
-            chunks.append(chunk)
+            parts.append(chunk)
             if level >= step.silence_db:
                 heard_sound = True
                 silent_for = 0.0
@@ -1822,7 +1835,7 @@ def _record_until_silence(target: str, step: RecordStep, log: LogCallback,
             raise EngineError(
                 "Звук не обнаружен. Проверьте, что воспроизведение идёт, и "
                 f"что выбран нужный источник (порог {step.silence_db:g} dB)")
-        _concat_chunks(chunks, target, log)
+        _concat_chunks(parts, target, log)
         _ensure_recorded(target, step)
         log(f"Записано: {target}")
         return target
@@ -1831,19 +1844,19 @@ def _record_until_silence(target: str, step: RecordStep, log: LogCallback,
 
 
 def _concat_chunks(chunks: Sequence[str], target: str, log: LogCallback) -> None:
-    """Склеивает порции в один файл без перекодирования."""
+    """Склеивает порции в один файл без перекодирования.
+
+    Порции уже в mp3 с одинаковыми параметрами, поэтому `-c copy` не только
+    быстрее, но и не портит звук повторным кодированием.
+    """
     if not chunks:
         raise EngineError("Запись не дала ни одной порции звука")
-    if len(chunks) == 1:
-        run_ffmpeg(["-y", "-i", chunks[0], "-c:a", "libmp3lame",
-                    "-b:a", RECORD_BITRATE, target], log)
-        return
     list_path = os.path.join(os.path.dirname(chunks[0]), "parts.txt")
     with open(list_path, "w", encoding="utf-8") as handle:
         for path in chunks:
             handle.write(f"file '{os.path.abspath(path)}'\n")
     run_ffmpeg(["-y", "-f", "concat", "-safe", "0", "-i", list_path,
-                "-c:a", "libmp3lame", "-b:a", RECORD_BITRATE, target], log)
+                "-c", "copy", target], log)
 
 
 def _ensure_recorded(target: str, step: RecordStep) -> None:
