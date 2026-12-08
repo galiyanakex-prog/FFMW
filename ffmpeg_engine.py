@@ -17,7 +17,7 @@ import threading
 import time
 import urllib.request
 import urllib.error
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import Callable, Iterable, List, Optional, Sequence
 from urllib.parse import urlparse
 
@@ -286,6 +286,9 @@ RECORD_SAMPLE_RATE = 48000
 # Ниже этого уровня запись считается тишиной: цифровая тишина даёт около
 # -91 dB, реальный звук — от -40 dB и выше.
 SILENCE_FLOOR_DB = -80.0
+# Окно измерения уровня при автостопе. Меньше — чаще дёргаем диск и CPU,
+# больше — стоп запаздывает. 0.5 с совпадает с прежней точностью порций.
+RECORD_LEVEL_WINDOW = 0.5
 # Сколько ждать первый звук, если предел записи не задан. Без этого ожидание
 # было бы бесконечным: забытая запись крутилась бы до закрытия окна.
 RECORD_WAIT_FOR_SOUND = 300.0
@@ -1054,14 +1057,51 @@ def default_monitor_source() -> str:
     return f"{sink}.monitor"
 
 
+def record_level_filter() -> str:
+    """Фильтр, печатающий уровень каждого окна в stderr.
+
+    Нужен автостопу: уровень читается из того же процесса, что пишет файл,
+    поэтому запись остаётся непрерывной. Порции с перезапуском ffmpeg для
+    этого не годятся — каждый запуск «съедает» около 0.3 с звука, и на
+    длинной записи теряются десятки секунд (замерено: 37% при порции 0.5 с).
+
+    `aresample` ставим намеренно: monitor-источник обычно 48 кГц, но если
+    устройство работает на 44.1 кГц, окно в 24000 отсчётов длиннее 0.5 с,
+    и порог выдержки тишины съехал бы.
+    """
+    samples = int(RECORD_SAMPLE_RATE * RECORD_LEVEL_WINDOW)
+    return (f"aresample={RECORD_SAMPLE_RATE},"
+            f"asetnsamples=n={samples}:p=0,"
+            "astats=metadata=1:reset=1,"
+            "ametadata=print:key=lavfi.astats.Overall.RMS_level")
+
+
+def parse_rms_level(line: str) -> Optional[float]:
+    """Уровень из строки `ametadata`; None — если строка про другое.
+
+    В тишине ffmpeg печатает `-inf`, и это валидное значение: оно ниже
+    любого порога, то есть корректно считается тишиной.
+    """
+    if "RMS_level=" not in line:
+        return None
+    try:
+        return float(line.split("RMS_level=")[1].split()[0])
+    except (IndexError, ValueError):
+        return None
+
+
 def build_record_args(target: str, step: RecordStep,
-                      source_name: str = "") -> List[str]:
+                      source_name: str = "",
+                      with_level: bool = False) -> List[str]:
     """Аргументы записи системного звука в файл.
 
     Длительность заранее неизвестна — её определяет либо тишина (её ловит
     `record_audio`, а не фильтр: живой источник не заканчивается, и ffmpeg
     сам не выйдет), либо кнопка «Стоп». `max_seconds` ограничивает запись
     сверху, чтобы забытая запись не заполнила диск.
+
+    `with_level` добавляет фильтр уровней: с ним процесс заодно сообщает,
+    насколько громко звучит источник, и автостоп не рвёт запись на порции.
     """
     ext = container_ext(target)
     if ext and ext not in AUDIO_FORMATS:
@@ -1073,6 +1113,8 @@ def build_record_args(target: str, step: RecordStep,
     if step.max_seconds > 0:
         args += ["-t", f"{step.max_seconds:.3f}"]
     args += ["-vn", "-ar", str(RECORD_SAMPLE_RATE)]
+    if with_level:
+        args += ["-af", record_level_filter()]
     args += audio_encode_args(ext or "mp3", bitrate=RECORD_BITRATE)
     args.append(target)
     return args
@@ -1347,6 +1389,8 @@ def _parse_int(value: object) -> int:
 def probe_streams(path: str) -> Streams:
     if not os.path.isfile(path):
         raise EngineError(f"Файл не найден: {path}")
+    if os.path.getsize(path) == 0:
+        raise EngineError(f"Файл пуст: {os.path.basename(path)}")
     cmd = [FFPROBE, "-v", "error", "-show_entries",
            "stream=codec_type,width,height,r_frame_rate,bit_rate:"
            "format=duration,bit_rate",
@@ -1784,79 +1828,83 @@ def _record_until_stopped(target: str, step: RecordStep, log: LogCallback,
 def _record_until_silence(target: str, step: RecordStep, log: LogCallback,
                           should_cancel: Optional[CancelCheck],
                           source: str) -> str:
-    """Режим тишины: пишем порциями, пока не наступит устойчивая тишина.
+    """Режим тишины: пишем непрерывно и следим за уровнем в реальном времени.
 
-    Порция короткая (0.5 с), поэтому автостоп срабатывает с точностью до
-    неё. Порции сразу пишутся в mp3 (0.5 с ≈ 12 КБ вместо 96 КБ у WAV),
-    иначе длинная запись занимает диск в восемь раз больше нужного.
+    ffmpeg запускается один: он и пишет файл, и сообщает уровень каждого окна
+    в stderr. Прежняя схема «порция 0.5 с → замер → следующая порция» звучит
+    логично, но каждый перезапуск процесса занимает ~0.3 с, за которые звук
+    с устройства теряется. На замере из 20 порций это 15.9 с реального времени
+    вместо 10 — 37% записи пропадало, а на слух это выглядело как заикание.
     """
-    workdir = tempfile.mkdtemp(prefix="ffmw_rec_")
-    chunk_seconds = 0.5
-    max_seconds = step.max_seconds or 0.0
+    cmd = [FFMPEG, "-hide_banner", "-nostdin", "-nostats", "-loglevel", "info",
+           *build_record_args(target, step, source, with_level=True)]
+    log("$ " + " ".join(_quote(part) for part in cmd))
+    try:
+        # bufsize=1 вместе с text=True даёт построчное чтение: уровень нужен
+        # сразу, а не после того, как буфер на 8 КБ заполнится.
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.PIPE, text=True, bufsize=1)
+    except OSError as exc:
+        raise EngineError(f"Не удалось запустить ffmpeg: {exc}") from exc
+
+    window = RECORD_LEVEL_WINDOW
     # Ждать первый звук бесконечно нельзя: без предела запись висела бы
     # вечно, если пользователь забыл включить воспроизведение.
-    wait_limit = max_seconds or RECORD_WAIT_FOR_SOUND
+    wait_limit = step.max_seconds or RECORD_WAIT_FOR_SOUND
     silent_for = 0.0
     heard_sound = False
-    parts: List[str] = []
+    cancelled = False
+    stop_reason = ""
     started = time.monotonic()
     try:
-        log("Слушаю системный звук — запись начнётся с первого звука")
+        log("Слушаю системный звук — запись идёт, стоп по тишине")
         while True:
-            if should_cancel is not None and should_cancel():
-                log("Запись остановлена пользователем")
-                break
-            elapsed = time.monotonic() - started
-            if elapsed >= wait_limit:
-                log(f"Достигнут предел записи: {wait_limit:g} с")
-                break
-            chunk = os.path.join(workdir, f"part_{len(parts):05d}.mp3")
-            chunk_step = replace(step, mode=RECORD_MODE_MANUAL,
-                                 max_seconds=chunk_seconds)
-            try:
-                run_ffmpeg(build_record_args(chunk, chunk_step, source), log)
-            except EngineError as exc:
-                raise EngineError(f"Запись прервалась: {exc}") from exc
-            if not os.path.isfile(chunk) or os.path.getsize(chunk) == 0:
+            line = proc.stderr.readline() if proc.stderr else ""
+            if not line:
+                break  # процесс завершился сам: источник исчерпан или ошибка
+            level = parse_rms_level(line)
+            if level is None:
                 continue
-            level = measure_max_volume(chunk)
-            parts.append(chunk)
             if level >= step.silence_db:
                 heard_sound = True
                 silent_for = 0.0
             elif heard_sound:
                 # Тишина считается только после первого звука: иначе запись
                 # остановилась бы до того, как пользователь включит трек.
-                silent_for += chunk_seconds
+                silent_for += window
                 if silent_for >= step.silence_seconds:
-                    log(f"Тишина {silent_for:.1f} с — останавливаю запись")
+                    stop_reason = f"Тишина {silent_for:.1f} с — останавливаю"
                     break
+            if should_cancel is not None and should_cancel():
+                cancelled = True
+                stop_reason = "Запись остановлена пользователем"
+                break
+            if time.monotonic() - started >= wait_limit:
+                stop_reason = f"Достигнут предел записи: {wait_limit:g} с"
+                break
+        if stop_reason:
+            log(stop_reason)
+        _stop_ffmpeg(proc)
+        if proc.stderr is not None:
+            # Остаток stderr нужно вычитать: незакрытый канал оставил бы
+            # процесс в подвешенном состоянии.
+            try:
+                proc.stderr.read()
+            except ValueError:
+                pass
+        if cancelled:
+            raise CancelledError("Обработка прервана пользователем")
         if not heard_sound:
             raise EngineError(
                 "Звук не обнаружен. Проверьте, что воспроизведение идёт, и "
                 f"что выбран нужный источник (порог {step.silence_db:g} dB)")
-        _concat_chunks(parts, target, log)
         _ensure_recorded(target, step)
         log(f"Записано: {target}")
         return target
     finally:
-        shutil.rmtree(workdir, ignore_errors=True)
-
-
-def _concat_chunks(chunks: Sequence[str], target: str, log: LogCallback) -> None:
-    """Склеивает порции в один файл без перекодирования.
-
-    Порции уже в mp3 с одинаковыми параметрами, поэтому `-c copy` не только
-    быстрее, но и не портит звук повторным кодированием.
-    """
-    if not chunks:
-        raise EngineError("Запись не дала ни одной порции звука")
-    list_path = os.path.join(os.path.dirname(chunks[0]), "parts.txt")
-    with open(list_path, "w", encoding="utf-8") as handle:
-        for path in chunks:
-            handle.write(f"file '{os.path.abspath(path)}'\n")
-    run_ffmpeg(["-y", "-f", "concat", "-safe", "0", "-i", list_path,
-                "-c", "copy", target], log)
+        if proc.poll() is None:
+            _stop_ffmpeg(proc, grace=3.0)
 
 
 def _ensure_recorded(target: str, step: RecordStep) -> None:

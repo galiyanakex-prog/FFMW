@@ -25,7 +25,7 @@ from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 PKG = "ffmw"
-VERSION = "1.5.1-2"
+VERSION = "1.5.1-3"
 MAINTAINER = "galiyanakex-prog <galiyanakex@gmail.com>"
 HOMEPAGE = "https://github.com/galiyanakex-prog/ffmw"
 SUMMARY = "GUI media converter powered by FFmpeg"
@@ -168,6 +168,11 @@ def write_docs(build_dir: Path) -> None:
         "  * Fixed: \"Без изменений\" failed on the second step of a chain —\n"
         "    the intermediate Matroska file reports no per-stream bitrate, so\n"
         "    the container bitrate is used as a fallback.\n"
+        "  * Fixed: recording lost ~37% of sound because each 0.5 s chunk\n"
+        "    required a new ffmpeg process (~0.3 s startup gap). Now the\n"
+        "    recording runs as a single process that also reads the level\n"
+        "    from its own stderr, so the stop is accurate and no sound is\n"
+        "    lost between chunks.\n"
         "  * Quality lists are now uniform across all five tools: one source\n"
         "    in the engine (VideoQuality and AudioQuality classes) instead of\n"
         "    per-tool variants.\n"

@@ -1634,33 +1634,46 @@ class TestIntermediateBitrate(unittest.TestCase):
         self.assertGreater(eng.probe_streams(target).duration, 1.0)
 
 
-class TestRecordTempFiles(unittest.TestCase):
-    """Временные порции записи не должны раздувать диск."""
+class TestRecordLevelStream(unittest.TestCase):
+    """Автостоп читает уровень из того же процесса, что пишет файл.
 
-    def test_chunks_are_mp3_not_wav(self):
-        """WAV-порции в 8 раз больше: 0.5 с стерео 48 кГц — 96 КБ против 12."""
+    Прежняя схема «порция 0.5 с → замер → следующая порция» теряла звук:
+    каждый перезапуск ffmpeg занимает ~0.3 с, за которые источник молчит.
+    Замер на 20 порциях: 15.9 с реального времени вместо 10 с звука (37%
+    потерано), на слух — заикание. Поэтому запись непрерывная.
+    """
+
+    def test_level_filter_is_requested_explicitly(self):
+        step = eng.RecordStep(mode=eng.RECORD_MODE_SILENCE)
+        plain = eng.build_record_args("/tmp/x.mp3", step, source_name="s")
+        with_level = eng.build_record_args("/tmp/x.mp3", step,
+                                           source_name="s", with_level=True)
+        self.assertNotIn("-af", plain)
+        self.assertIn("-af", with_level)
+
+    def test_level_filter_measures_fixed_windows(self):
+        """Окно фиксировано: на нём считается выдержка тишины."""
+        filt = eng.record_level_filter()
+        samples = int(eng.RECORD_SAMPLE_RATE * eng.RECORD_LEVEL_WINDOW)
+        self.assertIn(f"asetnsamples=n={samples}:p=0", filt)
+        self.assertIn("astats=metadata=1:reset=1", filt)
+        self.assertIn("RMS_level", filt)
+        # Без приведения частоты окно в 24000 отсчётов на устройстве 44.1 кГц
+        # длиннее 0.5 с, и выдержка тишины съехала бы.
+        self.assertIn(f"aresample={eng.RECORD_SAMPLE_RATE}", filt)
+
+    def test_parse_rms_level(self):
+        self.assertEqual(eng.parse_rms_level("RMS_level= -21.6"), -21.6)
+        self.assertEqual(eng.parse_rms_level("lavfi.astats.Overall.RMS_level="
+                                             " -inf"), float("-inf"))
+        self.assertIsNone(eng.parse_rms_level("Stream #0:0: Audio: mp3"))
+        self.assertIsNone(eng.parse_rms_level("RMS_level= нет-числа"))
+
+    def test_record_writes_mp3_not_wav(self):
         step = eng.RecordStep(mode=eng.RECORD_MODE_MANUAL, max_seconds=0.5)
         args = eng.build_record_args("/tmp/x.mp3", step, source_name="s")
         self.assertIn("libmp3lame", args)
         self.assertNotIn("pcm_s16le", args)
-
-    def test_concat_copies_without_reencoding(self):
-        """Склейка порций идёт копированием: перекодирование портит звук."""
-        chunks = []
-        workdir = tempfile.mkdtemp()
-        try:
-            for i in range(2):
-                path = os.path.join(workdir, f"p{i}.mp3")
-                eng.run_ffmpeg(["-y", "-f", "lavfi", "-i",
-                                "sine=frequency=440:duration=0.5",
-                                "-c:a", "libmp3lame", path], lambda _m: None)
-                chunks.append(path)
-            target = os.path.join(workdir, "joined.mp3")
-            eng._concat_chunks(chunks, target, lambda _m: None)
-            self.assertTrue(os.path.isfile(target))
-            self.assertGreater(eng.probe_streams(target).duration, 0.7)
-        finally:
-            shutil.rmtree(workdir, ignore_errors=True)
 
 
 class TestSilenceWatchdog(unittest.TestCase):
