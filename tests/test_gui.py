@@ -682,7 +682,7 @@ class TestGui(unittest.TestCase):
         self.assertEqual(values, eng.list_monitor_sources())
 
     def test_record_unavailable_disables_source_combo(self):
-        """Без звуковой системы источник выбрать нельзя."""
+        """Без звуковой системы выбирать нечего — гасим и список, и запись."""
         row = self.ui.rows[0]
         original = eng.list_monitor_sources
         eng.list_monitor_sources = lambda: []
@@ -691,9 +691,33 @@ class TestGui(unittest.TestCase):
             self.assertFalse(row.record_available)
             self.assertEqual(str(row.record_source_combo["state"]),
                              "disabled")
+            # Кнопка тоже гаснет: рабочая на вид кнопка, которая сразу
+            # выдаёт ошибку, — худший вариант из возможных.
+            self.assertEqual(str(row.record_btn["state"]), "disabled")
+            self.assertIn("Запись недоступна", str(row.record_hint["text"]))
         finally:
             eng.list_monitor_sources = original
             row._refresh_record_sources()
+
+    def test_record_available_clears_hint(self):
+        row = self.ui.rows[0]
+        if not row.record_available:
+            self.skipTest("нет звуковой системы")
+        self.assertEqual(str(row.record_btn["state"]), "normal")
+        self.assertEqual(str(row.record_hint["text"]), "")
+
+    def test_record_status_shows_level(self):
+        """Уровень виден при записи — иначе тишину замечают только в конце."""
+        row = self.ui.rows[0]
+        row.var.set("Запись звука")
+        row.set_recording(True, "● идёт запись…")
+        row.set_level(-18.4)
+        text = str(row.record_status["text"])
+        self.assertIn("запись", text)
+        self.assertIn("-18 дБ", text)
+        row.set_level(float("-inf"))
+        self.assertIn("тишина", str(row.record_status["text"]))
+        row.set_recording(False, "")
 
     def test_record_rejects_bad_threshold(self):
         row = self.ui.rows[0]

@@ -23,6 +23,8 @@ from urllib.parse import urlparse
 
 LogCallback = Callable[[str], None]
 CancelCheck = Callable[[], bool]
+# Уровень окна записи в dBFS (автостоп и индикатор в интерфейсе).
+LevelCallback = Callable[[float], None]
 
 FFMPEG = "ffmpeg"
 FFPROBE = "ffprobe"
@@ -1791,51 +1793,49 @@ def measure_max_volume(path: str) -> float:
 
 def record_audio(target: str, step: RecordStep, log: LogCallback,
                  should_cancel: Optional[CancelCheck] = None,
-                 source_name: str = "") -> str:
+                 source_name: str = "",
+                 level_cb: Optional[LevelCallback] = None) -> str:
     """Записывает системный звук в `target` и возвращает путь к файлу.
 
     Автостоп по тишине делает не фильтр, а сам код: `silenceremove` корректно
     завершает поток, но живой источник (`-f pulse`) не заканчивается никогда,
     поэтому ffmpeg продолжает читать устройство и процесс не выходит
-    (проверено: файл готов, а процесс живёт до таймаута). Поэтому пишем
-    порциями и после каждой порции смотрим уровень: тишина дольше заданной —
-    останавливаем запись.
+    (проверено: файл готов, а процесс живёт до таймаута).
+
+    `level_cb` получает уровень каждого окна (0.5 с) по ходу записи — по нему
+    интерфейс показывает, что звук действительно идёт. Данные всё равно
+    читаются для автостопа, поэтому индикатор ничего не стоит.
     """
     check_binaries(needs_record=True)
     source = source_name or step.source or default_monitor_source()
-    if step.mode == RECORD_MODE_MANUAL:
-        return _record_until_stopped(target, step, log, should_cancel, source)
-    return _record_until_silence(target, step, log, should_cancel, source)
+    return _record_stream(target, step, log, should_cancel, source, level_cb)
 
 
-def _record_until_stopped(target: str, step: RecordStep, log: LogCallback,
-                          should_cancel: Optional[CancelCheck],
-                          source: str) -> str:
-    """Ручной режим: пишем непрерывно, пока не нажали «Стоп»."""
-    args = build_record_args(target, step, source)
-    try:
-        run_ffmpeg(args, log, should_cancel)
-    except CancelledError:
-        # Остановка по кнопке — штатное завершение: файл уже содержит запись.
-        if not os.path.isfile(target) or os.path.getsize(target) == 0:
-            raise
-        log(f"Запись остановлена пользователем: {os.path.basename(target)}")
-    _ensure_recorded(target, step)
-    log(f"Записано: {target}")
-    return target
+def format_level_db(level: float) -> str:
+    """Уровень для показа человеку: «−18 дБ» или «тишина»."""
+    if level != level or level in (float("inf"), float("-inf")):
+        return "тишина"
+    if level < SILENCE_FLOOR_DB:
+        return "тишина"
+    return f"{level:.0f} дБ"
 
 
-def _record_until_silence(target: str, step: RecordStep, log: LogCallback,
-                          should_cancel: Optional[CancelCheck],
-                          source: str) -> str:
-    """Режим тишины: пишем непрерывно и следим за уровнем в реальном времени.
+def _record_stream(target: str, step: RecordStep, log: LogCallback,
+                   should_cancel: Optional[CancelCheck], source: str,
+                   level_cb: Optional[LevelCallback]) -> str:
+    """Пишет звук одним процессом и следит за уровнем в реальном времени.
 
     ffmpeg запускается один: он и пишет файл, и сообщает уровень каждого окна
     в stderr. Прежняя схема «порция 0.5 с → замер → следующая порция» звучит
     логично, но каждый перезапуск процесса занимает ~0.3 с, за которые звук
     с устройства теряется. На замере из 20 порций это 15.9 с реального времени
     вместо 10 — 37% записи пропадало, а на слух это выглядело как заикание.
+
+    Режимы отличаются только тем, что считается поводом остановиться: тишина
+    (автостоп) или кнопка «Стоп». Сам цикл чтения общий, поэтому индикатор
+    уровня работает в обоих режимах.
     """
+    stop_on_silence = step.mode != RECORD_MODE_MANUAL
     cmd = [FFMPEG, "-hide_banner", "-nostdin", "-nostats", "-loglevel", "info",
            *build_record_args(target, step, source, with_level=True)]
     log("$ " + " ".join(_quote(part) for part in cmd))
@@ -1850,15 +1850,19 @@ def _record_until_silence(target: str, step: RecordStep, log: LogCallback,
 
     window = RECORD_LEVEL_WINDOW
     # Ждать первый звук бесконечно нельзя: без предела запись висела бы
-    # вечно, если пользователь забыл включить воспроизведение.
-    wait_limit = step.max_seconds or RECORD_WAIT_FOR_SOUND
+    # вечно, если пользователь забыл включить воспроизведение. В ручном
+    # режиме предела нет — там запись кончается только по кнопке (или по
+    # `-t`, если задан max_seconds).
+    wait_limit = (step.max_seconds or RECORD_WAIT_FOR_SOUND) if stop_on_silence else 0.0
     silent_for = 0.0
     heard_sound = False
     cancelled = False
     stop_reason = ""
     started = time.monotonic()
     try:
-        log("Слушаю системный звук — запись идёт, стоп по тишине")
+        log("Слушаю системный звук — запись идёт, стоп по тишине"
+            if stop_on_silence else
+            "Слушаю системный звук — запись идёт, стоп по кнопке")
         while True:
             line = proc.stderr.readline() if proc.stderr else ""
             if not line:
@@ -1866,10 +1870,12 @@ def _record_until_silence(target: str, step: RecordStep, log: LogCallback,
             level = parse_rms_level(line)
             if level is None:
                 continue
+            if level_cb is not None:
+                level_cb(level)
             if level >= step.silence_db:
                 heard_sound = True
                 silent_for = 0.0
-            elif heard_sound:
+            elif heard_sound and stop_on_silence:
                 # Тишина считается только после первого звука: иначе запись
                 # остановилась бы до того, как пользователь включит трек.
                 silent_for += window
@@ -1880,7 +1886,7 @@ def _record_until_silence(target: str, step: RecordStep, log: LogCallback,
                 cancelled = True
                 stop_reason = "Запись остановлена пользователем"
                 break
-            if time.monotonic() - started >= wait_limit:
+            if wait_limit and time.monotonic() - started >= wait_limit:
                 stop_reason = f"Достигнут предел записи: {wait_limit:g} с"
                 break
         if stop_reason:
@@ -1894,8 +1900,16 @@ def _record_until_silence(target: str, step: RecordStep, log: LogCallback,
             except ValueError:
                 pass
         if cancelled:
-            raise CancelledError("Обработка прервана пользователем")
-        if not heard_sound:
+            # Остановка по кнопке — штатное завершение, если файл состоялся:
+            # в ручном режиме это единственный способ закончить запись.
+            if not os.path.isfile(target) or os.path.getsize(target) == 0:
+                raise CancelledError("Обработка прервана пользователем")
+            if not stop_on_silence:
+                log(f"Запись остановлена пользователем: "
+                    f"{os.path.basename(target)}")
+            else:
+                raise CancelledError("Обработка прервана пользователем")
+        elif stop_on_silence and not heard_sound:
             raise EngineError(
                 "Звук не обнаружен. Проверьте, что воспроизведение идёт, и "
                 f"что выбран нужный источник (порог {step.silence_db:g} dB)")
@@ -1905,6 +1919,13 @@ def _record_until_silence(target: str, step: RecordStep, log: LogCallback,
     finally:
         if proc.poll() is None:
             _stop_ffmpeg(proc, grace=3.0)
+        # Канал держит файловый дескриптор: без закрытия он остаётся за
+        # процессом до сборки мусора (и Python ругается ResourceWarning).
+        if proc.stderr is not None:
+            try:
+                proc.stderr.close()
+            except (OSError, ValueError):
+                pass
 
 
 def _ensure_recorded(target: str, step: RecordStep) -> None:

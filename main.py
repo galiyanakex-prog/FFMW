@@ -453,6 +453,12 @@ class RowPanel(ttk.Frame):
         self.record_status = ttk.Label(buttons, text="", style="Hint.TLabel")
         self.record_status.grid(row=0, column=2, padx=(10, 0))
 
+        # Причина, по которой запись недоступна: иначе кнопка выглядит
+        # рабочей, а нажатие приводит к окну с ошибкой.
+        self.record_hint = ttk.Label(frame, text="", style="Hint.TLabel")
+        self.record_hint.grid(row=8, column=0, columnspan=4, sticky="w",
+                              pady=(4, 0))
+
         self._refresh_record_sources()
         self._sync_record_mode()
         self.frames["Запись звука"] = frame
@@ -464,12 +470,23 @@ class RowPanel(ttk.Frame):
 
     def set_recording(self, active: bool, status: str = "") -> None:
         """Переключает кнопки записи и показывает состояние."""
-        self.record_btn.config(state="disabled" if active else "normal")
+        self.record_btn.config(
+            state="disabled" if active or not self.record_available else "normal")
         self.record_stop_btn.config(state="normal" if active else "disabled")
         self.record_status.config(text=status)
 
+    def set_level(self, level: float) -> None:
+        """Показывает текущую громкость записи.
+
+        Без этого индикатора легко записать тишину: кнопка нажата, надпись
+        «идёт запись» есть, а звук на нуле в браузере — и это выясняется
+        только после автостопа.
+        """
+        self.record_status.config(
+            text=f"● идёт запись… {eng.format_level_db(level)}")
+
     def _refresh_record_sources(self) -> None:
-        """Заполняет список источников и гасит его, если записи нет."""
+        """Заполняет список источников и гасит запись, если её нет."""
         try:
             sources = eng.list_monitor_sources()
             default = eng.default_monitor_source()
@@ -482,6 +499,12 @@ class RowPanel(ttk.Frame):
         self.record_available = bool(sources)
         self.record_source_combo.config(
             state="readonly" if self.record_available else "disabled")
+        self.record_btn.config(
+            state="normal" if self.record_available else "disabled")
+        self.record_hint.config(
+            text="" if self.record_available else
+            "Запись недоступна: не найдена звуковая система с monitor-"
+            "источником. Нужны pactl и PipeWire либо PulseAudio.")
 
     def _sync_record_mode(self) -> None:
         """Порог и выдержка тишины нужны только в режиме автостопа."""
@@ -1351,11 +1374,20 @@ class App(ttk.Frame):
     def _record_worker(self, step, target: str) -> None:
         try:
             eng.record_audio(target, step, self.log,
-                             self.record_event.is_set)
+                             self.record_event.is_set,
+                             level_cb=self._on_record_level)
             self.log_queue.put(("record_done", target))
         except eng.EngineError as exc:
             kind = "record_cancel" if isinstance(exc, eng.CancelledError) else "record_error"
             self.log_queue.put((kind, str(exc)))
+
+    def _on_record_level(self, level: float) -> None:
+        """Уровень приходит из рабочего потока — только через очередь.
+
+        Tkinter нельзя трогать из чужого потока, поэтому значение уходит
+        сообщением, а надпись обновляет `_drain_log`.
+        """
+        self.log_queue.put(("record_level", level))
 
     def stop_recording(self) -> None:
         if self.record_thread and self.record_thread.is_alive():
@@ -1528,6 +1560,9 @@ class App(ttk.Frame):
                     self._append_log("✗ " + (message[1] or ""))
                     messagebox.showerror("Ошибка",
                                          message[1] or "Неизвестная ошибка")
+                elif kind == "record_level":
+                    if self.record_row is not None:
+                        self.record_row.set_level(message[1])
                 elif kind == "record_done":
                     self._finish_record()
                     self._append_log(f"✓ Запись сохранена: {message[1]}")

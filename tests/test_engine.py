@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -20,6 +21,11 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import ffmpeg_engine as eng  # noqa: E402
 
 HAS_FFMPEG = bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
+
+# Настоящая музыка для проверки записи: синтетический синус подтверждает
+# только, что процесс не упал, а здесь видно, что звук дошёл до файла.
+TEST_AUDIO = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                          "audio_test", "test_example.mp3")
 
 # Загрузка проверяется без сети: вместо настоящего yt-dlp подставляется
 # скрипт-заглушка, который на `-J` отдаёт заготовленный JSON со списком
@@ -1539,7 +1545,8 @@ class TestRecordInPipeline(unittest.TestCase):
                         "sine=frequency=440:duration=0.5",
                         "-c:a", "libmp3lame", self.sample], lambda _m: None)
 
-        def fake_record(target, step, log, should_cancel=None, source_name=""):
+        def fake_record(target, step, log, should_cancel=None, source_name="",
+                        **_extra):
             self.calls.append(target)
             shutil.copyfile(self.sample, target)
             return target
@@ -1674,6 +1681,100 @@ class TestRecordLevelStream(unittest.TestCase):
         args = eng.build_record_args("/tmp/x.mp3", step, source_name="s")
         self.assertIn("libmp3lame", args)
         self.assertNotIn("pcm_s16le", args)
+
+    def test_level_text_for_people(self):
+        self.assertEqual(eng.format_level_db(-18.4), "-18 дБ")
+        self.assertEqual(eng.format_level_db(float("-inf")), "тишина")
+        # Ниже порога «звука нет» — для человека это тоже тишина, а не
+        # «-95 дБ»: цифра тут ничего не объясняет.
+        self.assertEqual(eng.format_level_db(-95.0), "тишина")
+
+
+class TestRecordRealSound(unittest.TestCase):
+    """Запись настоящего файла через системный выход.
+
+    Синтетический синус показывает только, что процесс жив: он ничего не
+    говорит ни о громкости, ни о том, что слышно в записи. Здесь играет
+    подготовленный mp3 — ровно тот путь, которым идёт пользователь:
+    файл → звуковая карта → monitor → запись → файл.
+
+    Пропускается, если на машине нет звуковой системы или плеера: без них
+    проверить нечего.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        if not os.path.isfile(TEST_AUDIO):
+            raise unittest.SkipTest("нет tests/audio_test/test_example.mp3")
+        if not shutil.which("ffplay"):
+            raise unittest.SkipTest("нет ffplay")
+        try:
+            eng.check_binaries(needs_record=True)
+            eng.default_monitor_source()
+        except eng.EngineError:
+            raise unittest.SkipTest("нет pactl или monitor-источника")
+
+    def setUp(self):
+        self.player = None
+        self.workdir = tempfile.mkdtemp()
+
+    def tearDown(self):
+        if self.player is not None and self.player.poll() is None:
+            try:
+                self.player.terminate()
+                self.player.wait(timeout=5)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        shutil.rmtree(self.workdir, ignore_errors=True)
+
+    def _play(self, seconds: float) -> None:
+        self.player = subprocess.Popen(
+            ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet",
+             "-t", f"{seconds:g}", TEST_AUDIO],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, start_new_session=True)
+        # Плееру нужно время открыть выход: запись, начатая сразу, поймала бы
+        # тишину и остановилась по автостопу, ничего не записав.
+        time.sleep(1.5)
+
+    def test_records_playing_file_with_silence_stop(self):
+        self._play(6)
+        levels = []
+        target = os.path.join(self.workdir, "rec.mp3")
+        step = eng.RecordStep(mode=eng.RECORD_MODE_SILENCE,
+                              silence_db=-45.0, silence_seconds=1.5,
+                              max_seconds=10.0)
+        eng.record_audio(target, step, lambda _m: None, level_cb=levels.append)
+
+        streams = eng.probe_streams(target)
+        self.assertGreater(streams.duration, 1.0)
+        self.assertGreater(len(levels), 0, "уровень не дошёл до приёмника")
+        # Записался звук, а не тишина: автостоп нашёл первый звук и потом
+        # дождался тишины в конце трека.
+        self.assertGreater(eng.measure_max_volume(target), -45.0)
+
+    def test_records_in_manual_mode_until_stop(self):
+        self._play(4)
+        target = os.path.join(self.workdir, "manual.mp3")
+        stop = threading.Event()
+        result = {}
+
+        def worker():
+            try:
+                result["path"] = eng.record_audio(
+                    target, eng.RecordStep(mode=eng.RECORD_MODE_MANUAL),
+                    lambda _m: None, stop.is_set)
+            except eng.EngineError as exc:
+                result["error"] = exc
+
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+        time.sleep(3.0)
+        stop.set()
+        thread.join(20)
+        self.assertNotIn("error", result, result.get("error"))
+        self.assertGreater(eng.probe_streams(target).duration, 2.0)
+        self.assertGreater(eng.measure_max_volume(target), -45.0)
 
 
 class TestSilenceWatchdog(unittest.TestCase):
